@@ -119,7 +119,7 @@ Run-Case "jpeg-no-jbrd"      @("test-images\rgb.jpg", "$dir\jpeg-no-jbrd.jxl", "
 # single command string; `$OutFile` is checked for a valid JXL signature
 # ("" = no output file expected).
 function Run-PipeCase {
-    param($Name, [string]$Cmd, [string]$OutFile, [switch]$Fail, [string]$Sig = "any")
+    param($Name, [string]$Cmd, [string]$OutFile, [switch]$Fail, [string]$ExpectedSig = "any")
     Write-Host "--- $Name ---" -ForegroundColor Cyan
     cmd /c $Cmd
     $code = $LASTEXITCODE
@@ -131,14 +131,14 @@ function Run-PipeCase {
     if ($code -ne 0) { Write-Host "FAIL exit=$code" -ForegroundColor Red; $script:fail++; return }
     if (-not (Test-Path $OutFile)) { Write-Host "FAIL no output file" -ForegroundColor Red; $script:fail++; return }
     $b = [System.IO.File]::ReadAllBytes((Resolve-Path $OutFile).Path)
-    $sig = if ($b[0] -eq 0xFF -and $b[1] -eq 0x0A) { "bare" }
+    $actualSig = if ($b[0] -eq 0xFF -and $b[1] -eq 0x0A) { "bare" }
         elseif ($b.Length -ge 12 -and $b[0] -eq 0 -and $b[4] -eq 0x4A -and $b[5] -eq 0x58 -and $b[6] -eq 0x4C -and $b[7] -eq 0x20) { "container" }
         else { "BAD" }
-    if ($Sig -ne "any" -and $sig -ne $Sig) {
-        Write-Host "FAIL expected signature $Sig, got $sig" -ForegroundColor Red; $script:fail++; return
+    if ($ExpectedSig -ne "any" -and $actualSig -ne $ExpectedSig) {
+        Write-Host "FAIL expected signature $ExpectedSig, got $actualSig" -ForegroundColor Red; $script:fail++; return
     }
-    if ($sig -eq "BAD") { Write-Host "FAIL bad magic" -ForegroundColor Red; $script:fail++; return }
-    Write-Host ("OK  {0} bytes ({1})" -f $b.Length, $sig) -ForegroundColor Green
+    if ($actualSig -eq "BAD") { Write-Host "FAIL bad magic" -ForegroundColor Red; $script:fail++; return }
+    Write-Host ("OK  {0} bytes ({1})" -f $b.Length, $actualSig) -ForegroundColor Green
     $script:pass++
 }
 
