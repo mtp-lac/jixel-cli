@@ -27,6 +27,14 @@ Its release notes record the source commit, and its binary reports `X.Y.Z`.
 Both channels can be selected manually using the workflow's `channel` input.
 Each release verifies the manifest, resolved library, and binary versions.
 
+After a stable GitHub release succeeds, the workflow publishes the same source
+commit as `jixel-cli` on crates.io. Nightly releases do not publish crates. Set
+the repository's `CARGO_REGISTRY_TOKEN` Actions secret to a crates.io API token
+with publish access to `jixel-cli` before running a stable release. The workflow
+skips the upload when that version is already published, so stable releases can
+be rerun safely. If publishing fails, rerun the failed job after fixing the
+cause.
+
 ## Building & testing
 
 ```powershell

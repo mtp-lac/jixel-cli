@@ -263,3 +263,62 @@ jobs:
           make_latest: ${{ needs.prepare.outputs.channel == 'stable' && 'true' || 'false' }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  publish-crate:
+    needs: [prepare, release]
+    if: needs.prepare.outputs.action == 'release' && needs.prepare.outputs.channel == 'stable'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Check package and library versions
+        run: python .github/scripts/version.py --expected "$VERSION"
+
+      - name: Check whether the crate version is published
+        id: registry
+        run: |
+          set -euo pipefail
+          STATUS=$(curl --silent --show-error --location --retry 3 --retry-delay 2 \
+            --user-agent "jixel-cli-release (https://github.com/${GITHUB_REPOSITORY})" \
+            --output /dev/null --write-out '%{http_code}' \
+            "https://crates.io/api/v1/crates/jixel-cli/${VERSION}")
+          case "$STATUS" in
+            200)
+              echo "published=true" >> "$GITHUB_OUTPUT"
+              echo "jixel-cli ${VERSION} is already published; skipping upload."
+              ;;
+            404)
+              echo "published=false" >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "::error::Checking crates.io returned HTTP ${STATUS}"
+              exit 1
+              ;;
+          esac
+
+      - name: Setup Rust
+        if: steps.registry.outputs.published == 'false'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Publish crate
+        if: steps.registry.outputs.published == 'false'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CARGO_REGISTRY_TOKEN:-}" ]; then
+            echo "::error::Set the CARGO_REGISTRY_TOKEN repository secret to a crates.io token with publish access to jixel-cli."
+            exit 1
+          fi
+          cargo generate-lockfile
+          cargo publish --locked
