@@ -113,6 +113,47 @@ Run-Case "jpeg-pixels"       @("test-images\rgb.jpg", "$dir\jpeg-pixels.jxl", "-
 Run-Case "jpeg-pixels-lossless" @("test-images\rgb.jpg", "$dir\jpeg-pixels-lossless.jxl", "-j", "0", "-q", "100")
 Run-Case "jpeg-no-jbrd"      @("test-images\rgb.jpg", "$dir\jpeg-no-jbrd.jxl", "--allow_jpeg_reconstruction", "0") -Sig "bare"
 
+# --- stdin/stdout pipes (`-`, issue #2) ---
+# cmd redirection (`<`, `>`) is byte-safe; PowerShell `>` / pipelines would
+# re-encode binary stdout, so pipe cases go through `cmd /c`. `$Cmd` is a
+# single command string; `$OutFile` is checked for a valid JXL signature
+# ("" = no output file expected).
+function Run-PipeCase {
+    param($Name, [string]$Cmd, [string]$OutFile, [switch]$Fail, [string]$ExpectedSig = "any")
+    Write-Host "--- $Name ---" -ForegroundColor Cyan
+    cmd /c $Cmd
+    $code = $LASTEXITCODE
+    if ($Fail) {
+        if ($code -ne 0) { Write-Host "OK  rejected as expected (exit=$code)" -ForegroundColor Green; $script:pass++ }
+        else { Write-Host "FAIL accepted invalid input" -ForegroundColor Red; $script:fail++ }
+        return
+    }
+    if ($code -ne 0) { Write-Host "FAIL exit=$code" -ForegroundColor Red; $script:fail++; return }
+    if (-not (Test-Path $OutFile)) { Write-Host "FAIL no output file" -ForegroundColor Red; $script:fail++; return }
+    $b = [System.IO.File]::ReadAllBytes((Resolve-Path $OutFile).Path)
+    $actualSig = if ($b[0] -eq 0xFF -and $b[1] -eq 0x0A) { "bare" }
+        elseif ($b.Length -ge 12 -and $b[0] -eq 0 -and $b[4] -eq 0x4A -and $b[5] -eq 0x58 -and $b[6] -eq 0x4C -and $b[7] -eq 0x20) { "container" }
+        else { "BAD" }
+    if ($ExpectedSig -ne "any" -and $actualSig -ne $ExpectedSig) {
+        Write-Host "FAIL expected signature $ExpectedSig, got $actualSig" -ForegroundColor Red; $script:fail++; return
+    }
+    if ($actualSig -eq "BAD") { Write-Host "FAIL bad magic" -ForegroundColor Red; $script:fail++; return }
+    Write-Host ("OK  {0} bytes ({1})" -f $b.Length, $actualSig) -ForegroundColor Green
+    $script:pass++
+}
+
+Run-PipeCase "pipe-stdin-file"   "$exe - $dir\pipe-stdin-file.jxl --quiet < $img" "$dir\pipe-stdin-file.jxl"
+Run-PipeCase "pipe-file-stdout"  "$exe $img - --quiet > $dir\pipe-file-stdout.jxl" "$dir\pipe-file-stdout.jxl"
+Run-PipeCase "pipe-stdin-stdout" "$exe - - --quiet < $img > $dir\pipe-stdin-stdout.jxl" "$dir\pipe-stdin-stdout.jxl"
+Run-PipeCase "pipe-jpeg-stdin"   "$exe - $dir\pipe-jpeg-stdin.jxl --quiet < test-images\rgb.jpg" "$dir\pipe-jpeg-stdin.jxl" -Sig "container"
+# error cases: bare `-` needs an explicit OUTPUT; empty stdin has no image
+Run-PipeCase "err-bare-dash"     "$exe - --quiet" "" -Fail
+Run-PipeCase "err-empty-stdin"   "$exe - $dir\neg-pipe1.jxl --quiet < NUL" "" -Fail
+# No Windows case for stdout write failure (e.g. broken pipe): a small output
+# fits the pipe buffer, so the failure is timing-dependent here. It is covered
+# by `write_output` returning Err on write failure (unit test: file target)
+# and a Linux `| head -c 10` broken-pipe check.
+
 # --- error cases (must exit non-zero) ---
 Run-Case "err-jpeg-dist"     @("test-images\rgb.jpg", "$dir\neg1.jxl", "-d", "1.0") -Fail
 Run-Case "err-q-and-d"       @($img, "$dir\neg2.jxl", "-d", "1", "-q", "90") -Fail

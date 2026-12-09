@@ -32,6 +32,35 @@ jixel-cli.exe photo.png out.jxl --progressive_dc 1 --progressive_dc_levels 2
 
 `OUTPUT` may be omitted (writes `INPUT.jxl`; cjxl requires it).
 
+## Pipes (`-` for stdin/stdout)
+
+`-` as `INPUT` reads the image from stdin; `-` as `OUTPUT` writes the JXL
+bytes to stdout. All status output goes to stderr, so stdout stays clean
+for binary data.
+
+```powershell
+# stdin -> file
+Get-Content photo.png -AsByteStream -Raw | jixel-cli.exe - out.jxl
+# file -> stdout (captured with cmd: PowerShell `>` would re-encode binary output)
+cmd /c "jixel-cli.exe photo.png - > out.jxl"
+# stdin -> stdout
+cmd /c "jixel-cli.exe - - < photo.png > out.jxl"
+# JPEG stdin is transcoded losslessly, like a JPEG file input
+Get-Content photo.jpg -AsByteStream -Raw | jixel-cli.exe - out.jxl
+```
+
+With `-` as `INPUT`, `OUTPUT` is required — bare `jixel-cli -` is an error,
+because no output file name can be derived from stdin. This is pipe support
+only, not streaming encode/decode: there is no `--streaming_input/output`
+(cjxl's streaming flags have no jixel API; see
+[docs/cjxl-alignment.md](<docs/cjxl-alignment.md>)).
+
+On Windows, piped stdin/stdout are binary-safe: Rust reads/writes them via
+the Win32 `ReadFile`/`WriteFile` APIs, not the C runtime stdio, so there is
+no text-mode CRLF translation to disable. (Binary-mode behaviour on a
+Windows host has not been verified in this checkout's Linux CI run; see the
+alignment doc.)
+
 ## Options
 
 ### cjxl-compatible flags
