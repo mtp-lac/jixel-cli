@@ -7,7 +7,8 @@ use jxl_oxide::integration::JxlDecoder;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Expect {
-    /// Lossless: decoded pixels must match the source bit-exactly.
+    /// Lossless: decoded pixels must match the source bit-exactly in the
+    /// source's native sample space (see `exact_mismatch`).
     Exact,
     /// Lossy/transcode: must decode; report PSNR and max error.
     Report,
@@ -388,6 +389,64 @@ fn decode_jxl(path: &str) -> Result<DynamicImage, String> {
     DynamicImage::from_decoder(decoder).map_err(|e| format!("decode: {e}"))
 }
 
+/// Bit-exact comparison for lossless cases, in the source's native sample
+/// space: f32 sources compare as f32, 16-bit sources as u16, everything else
+/// as u8. Comparing normalized f32 instead is not variant-stable: converting
+/// the same u8 sample via different `DynamicImage` variants (e.g. an `Rgb8`
+/// source vs a grayscale `Luma8` decode, as jixel emits for R=G=B inputs)
+/// can differ by 1 ULP even when the integer samples are identical, which
+/// produced false "NOT bit-exact" failures. Returns a description of the
+/// largest absolute sample difference when any mismatch exists.
+fn exact_mismatch(src: &DynamicImage, dec: &DynamicImage) -> Option<String> {
+    match src {
+        DynamicImage::ImageRgb32F(_) | DynamicImage::ImageRgba32F(_) => {
+            let a = src.to_rgba32f();
+            let b = dec.to_rgba32f();
+            let mut max_diff = 0.0f32;
+            for (pa, pb) in a.pixels().zip(b.pixels()) {
+                for ca in 0..4 {
+                    let diff = (pa.0[ca] - pb.0[ca]).abs();
+                    if diff > max_diff {
+                        max_diff = diff;
+                    }
+                }
+            }
+            (max_diff != 0.0).then(|| format!("NOT bit-exact: max sample diff {max_diff}"))
+        }
+        DynamicImage::ImageLuma16(_)
+        | DynamicImage::ImageLumaA16(_)
+        | DynamicImage::ImageRgb16(_)
+        | DynamicImage::ImageRgba16(_) => {
+            let a = src.to_rgba16();
+            let b = dec.to_rgba16();
+            let mut max_diff = 0u16;
+            for (pa, pb) in a.pixels().zip(b.pixels()) {
+                for ca in 0..4 {
+                    let diff = pa.0[ca].abs_diff(pb.0[ca]);
+                    if diff > max_diff {
+                        max_diff = diff;
+                    }
+                }
+            }
+            (max_diff != 0).then(|| format!("NOT bit-exact: max sample diff {max_diff} (16-bit)"))
+        }
+        _ => {
+            let a = src.to_rgba8();
+            let b = dec.to_rgba8();
+            let mut max_diff = 0u8;
+            for (pa, pb) in a.pixels().zip(b.pixels()) {
+                for ca in 0..4 {
+                    let diff = pa.0[ca].abs_diff(pb.0[ca]);
+                    if diff > max_diff {
+                        max_diff = diff;
+                    }
+                }
+            }
+            (max_diff != 0).then(|| format!("NOT bit-exact: max sample diff {max_diff} (8-bit)"))
+        }
+    }
+}
+
 fn run_case(case: &Case) -> Result<String, String> {
     let src = image::open(case.src).map_err(|e| format!("source open: {e}"))?;
     let dec = decode_jxl(case.jxl)?;
@@ -433,17 +492,14 @@ fn run_case(case: &Case) -> Result<String, String> {
     };
 
     match case.expect {
-        Expect::Exact => {
-            if max_diff == 0.0 {
-                Ok(format!(
-                    "lossless bit-exact ({}x{})",
-                    src.width(),
-                    src.height()
-                ))
-            } else {
-                Err(format!("NOT bit-exact: max sample diff {max_diff}"))
-            }
-        }
+        Expect::Exact => match exact_mismatch(&src, &dec) {
+            None => Ok(format!(
+                "lossless bit-exact ({}x{})",
+                src.width(),
+                src.height()
+            )),
+            Some(e) => Err(e),
+        },
         _ => Ok(format!(
             "decoded {}x{}, PSNR {:.1} dB, max diff {:.4}",
             src.width(),

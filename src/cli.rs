@@ -30,10 +30,14 @@ fn bounded_f32(min: f32, max: f32) -> impl Fn(&str) -> Result<f32, String> + Clo
     about = "JPEG XL encoder (cjxl-compatible CLI on top of jixel)"
 )]
 pub struct Args {
-    /// the input image (PNG, JPEG, GIF, PNM, WebP, EXR, ...)
+    /// the input image (PNG, JPEG, GIF, PNM, WebP, EXR, ...).
+    /// Use `-` to read the image from stdin (e.g. in a pipe).
     pub input: PathBuf,
 
-    /// the compressed JXL output file (default: INPUT with .jxl)
+    /// the compressed JXL output file (default: INPUT with .jxl).
+    /// Use `-` to write the JXL bytes to stdout (e.g. in a pipe).
+    /// When INPUT is `-`, OUTPUT is required: no file name can be
+    /// derived from stdin, so bare `jixel-cli -` is an error.
     #[arg(value_name = "OUTPUT")]
     pub output: Option<PathBuf>,
 

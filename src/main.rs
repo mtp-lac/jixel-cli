@@ -8,6 +8,7 @@
 
 mod cli;
 
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -31,7 +32,11 @@ fn main() {
         }
     };
     if let Err(err) = run(&args) {
-        eprintln!("Error: {err:#}");
+        // Report the error without panicking if stderr is unwritable:
+        // `eprintln!` panics on a stderr write error, and with
+        // `panic = "abort"` that would turn an exit-1 error into SIGABRT
+        // (e.g. `2> /dev/full`, or a broken stderr pipe).
+        let _ = writeln!(std::io::stderr(), "Error: {err:#}");
         std::process::exit(1);
     }
 }
@@ -173,20 +178,102 @@ fn resolve_coding(args: &Args, file_bytes: &[u8]) -> Result<Coding> {
     })
 }
 
-fn output_path(args: &Args) -> PathBuf {
-    args.output.clone().unwrap_or_else(|| {
-        let mut p = args.input.clone();
-        p.set_extension("jxl");
-        p
-    })
+/// A `-` positional means stdin/stdout (pipe support, issue #2).
+fn is_dash(path: &PathBuf) -> bool {
+    path.as_os_str() == "-"
+}
+
+/// Where the encoded JXL bytes go.
+#[derive(Debug)]
+enum OutputTarget {
+    /// Write the bytes to stdout (binary; all status output goes to stderr).
+    Stdout,
+    /// Write the bytes to a file.
+    File(PathBuf),
+}
+
+/// Resolve where the output goes.
+///
+/// * `OUTPUT` of `-` means stdout.
+/// * No `OUTPUT` derives `INPUT.jxl` from a file input — except when INPUT
+///   is `-` (stdin): no file name can be derived from stdin, so bare
+///   `jixel-cli -` is an error asking for an explicit output instead of
+///   silently defaulting to stdout.
+fn resolve_output(args: &Args) -> Result<OutputTarget> {
+    match &args.output {
+        Some(p) if is_dash(p) => Ok(OutputTarget::Stdout),
+        Some(p) => Ok(OutputTarget::File(p.clone())),
+        None => {
+            if is_dash(&args.input) {
+                bail!(
+                    "INPUT is `-` (stdin), so OUTPUT is required: no output file \
+                     name can be derived from stdin. Pass an output file or `-` \
+                     for stdout, e.g. `jixel-cli - out.jxl` or `jixel-cli - -`."
+                );
+            }
+            let mut p = args.input.clone();
+            p.set_extension("jxl");
+            Ok(OutputTarget::File(p))
+        }
+    }
+}
+
+/// Display name for the input used in error messages (`-` reads as "stdin").
+fn input_display(args: &Args) -> String {
+    if is_dash(&args.input) {
+        "stdin".to_string()
+    } else {
+        args.input.display().to_string()
+    }
+}
+
+/// Read the input image bytes: from stdin when INPUT is `-`, else from file.
+///
+/// Note on Windows: Rust's `std::io::Stdin` reads via the Win32 `ReadFile`
+/// API, not the C runtime stdio, so there is no CRT text-mode CRLF
+/// translation to disable — piped stdin is already binary. (Not verified on
+/// a Windows host here; see docs/cjxl-alignment.md.)
+fn read_input(args: &Args) -> Result<Vec<u8>> {
+    if is_dash(&args.input) {
+        let mut buf = Vec::new();
+        std::io::stdin()
+            .lock()
+            .read_to_end(&mut buf)
+            .context("Reading image data failed: stdin")?;
+        Ok(buf)
+    } else {
+        std::fs::read(&args.input)
+            .with_context(|| format!("Reading image data failed: {}", args.input.display()))
+    }
+}
+
+/// Write the encoded JXL bytes: to stdout when OUTPUT is `-` (binary write +
+/// flush), else to a file.
+///
+/// Note on Windows: Rust's `std::io::Stdout` writes via the Win32
+/// `WriteFile` API, not the C runtime stdio, so there is no CRT text-mode
+/// CRLF translation to disable — piped stdout is already binary. (Not
+/// verified on a Windows host here; see docs/cjxl-alignment.md.)
+fn write_output(target: &OutputTarget, bytes: &[u8]) -> Result<()> {
+    match target {
+        OutputTarget::Stdout => {
+            let stdout = std::io::stdout();
+            let mut lock = stdout.lock();
+            lock.write_all(bytes)
+                .context("Could not write jxl data to stdout")?;
+            lock.flush().context("Could not flush stdout")?;
+            Ok(())
+        }
+        OutputTarget::File(p) => std::fs::write(p, bytes)
+            .with_context(|| format!("Could not write jxl file: {}", p.display())),
+    }
 }
 
 fn run(args: &Args) -> Result<()> {
     let start = Instant::now();
 
-    let out_path = output_path(args);
-    let file_bytes = std::fs::read(&args.input)
-        .with_context(|| format!("Reading image data failed: {}", args.input.display()))?;
+    let out_target = resolve_output(args)?;
+    let file_bytes = read_input(args)?;
     let coding = resolve_coding(args, &file_bytes)?;
 
     if !args.quiet {
@@ -223,8 +310,7 @@ fn run(args: &Args) -> Result<()> {
             .with_num_threads(args.thread_count());
         let jxl_bytes = encode_jpeg_lossless_with_config(&file_bytes, &tcfg)
             .context("JPEG transcode failed")?;
-        std::fs::write(&out_path, &jxl_bytes)
-            .with_context(|| format!("Could not write jxl file: {}", out_path.display()))?;
+        write_output(&out_target, &jxl_bytes)?;
         if !args.quiet {
             print_compressed(&jxl_bytes, 0, start.elapsed(), Some(args.thread_count()));
         }
@@ -232,7 +318,7 @@ fn run(args: &Args) -> Result<()> {
     }
 
     let img = image::load_from_memory(&file_bytes)
-        .with_context(|| format!("Getting pixel data failed: {}", args.input.display()))?;
+        .with_context(|| format!("Getting pixel data failed: {}", input_display(args)))?;
     let pixels = (img.width() as usize) * (img.height() as usize);
 
     if args.verbose > 0 {
@@ -260,7 +346,7 @@ fn run(args: &Args) -> Result<()> {
         }
         let meta = fl_meta(args)?;
         encode_fast_lossless_dynamic(&img, strip, &meta)
-            .with_context(|| format!("Fast-lossless encode failed: {}", args.input.display()))?
+            .with_context(|| format!("Fast-lossless encode failed: {}", input_display(args)))?
     } else {
         let mode = match (coding.lossless, args.modular()) {
             (true, _) => "Modular",
@@ -286,11 +372,10 @@ fn run(args: &Args) -> Result<()> {
         }
         let config = encode_config(args, &coding)?;
         encode_image_dynamic(&img, &config, strip)
-            .with_context(|| format!("EncodeImageJXL() failed: {}", args.input.display()))?
+            .with_context(|| format!("EncodeImageJXL() failed: {}", input_display(args)))?
     };
 
-    std::fs::write(&out_path, &jxl_bytes)
-        .with_context(|| format!("Could not write jxl file: {}", out_path.display()))?;
+    write_output(&out_target, &jxl_bytes)?;
 
     if !args.quiet {
         let threads = if args.fast_lossless {
@@ -761,4 +846,90 @@ fn fl_meta(args: &Args) -> Result<FlMeta> {
         meta.orientation = Orientation::from_exif(v).context("Invalid orientation value")?;
     }
     Ok(meta)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    fn parse(argv: &[&str]) -> Args {
+        Args::try_parse_from(argv).expect("test argv parses")
+    }
+
+    #[test]
+    fn output_defaults_to_input_jxl() {
+        let args = parse(&["jixel-cli", "photo.png"]);
+        assert!(
+            matches!(resolve_output(&args), Ok(OutputTarget::File(p)) if p == PathBuf::from("photo.jxl"))
+        );
+    }
+
+    #[test]
+    fn dash_output_means_stdout() {
+        let args = parse(&["jixel-cli", "photo.png", "-"]);
+        assert!(matches!(resolve_output(&args), Ok(OutputTarget::Stdout)));
+    }
+
+    #[test]
+    fn dash_input_with_file_output() {
+        let args = parse(&["jixel-cli", "-", "out.jxl"]);
+        assert!(
+            matches!(resolve_output(&args), Ok(OutputTarget::File(p)) if p == PathBuf::from("out.jxl"))
+        );
+    }
+
+    #[test]
+    fn dash_input_with_dash_output() {
+        let args = parse(&["jixel-cli", "-", "-"]);
+        assert!(matches!(resolve_output(&args), Ok(OutputTarget::Stdout)));
+    }
+
+    #[test]
+    fn bare_dash_input_errors() {
+        let args = parse(&["jixel-cli", "-"]);
+        let err = resolve_output(&args).expect_err("bare `jixel-cli -` must fail");
+        assert!(
+            err.to_string().contains("OUTPUT is required"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn input_display_names_stdin() {
+        let args = parse(&["jixel-cli", "-", "-"]);
+        assert_eq!(input_display(&args), "stdin");
+        let args = parse(&["jixel-cli", "photo.png"]);
+        assert_eq!(input_display(&args), "photo.png");
+    }
+
+    fn test_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join("jixel-cli-stdin-stdout-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn read_input_from_file() {
+        let path = test_dir().join("in.bin");
+        std::fs::write(&path, [0x89u8, 0x50, 0x4E, 0x47]).unwrap();
+        let args = parse(&["jixel-cli", path.to_str().unwrap()]);
+        assert_eq!(read_input(&args).unwrap(), [0x89u8, 0x50, 0x4E, 0x47]);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn write_output_to_file_round_trips() {
+        let path = test_dir().join("out.jxl");
+        let _ = std::fs::remove_file(&path);
+        write_output(&OutputTarget::File(path.clone()), b"fake-jxl-bytes").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"fake-jxl-bytes");
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn write_output_to_missing_directory_errors() {
+        let target = OutputTarget::File(PathBuf::from("/nonexistent-dir-xyz/out.jxl"));
+        assert!(write_output(&target, b"x").is_err());
+    }
 }

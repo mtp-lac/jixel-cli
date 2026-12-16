@@ -17,6 +17,31 @@ jixel-cli  [OPTIONS] INPUT [OUTPUT]
 |------|-----------|-------|
 | `INPUT` (required) | `INPUT` (required) | ✓ |
 | `OUTPUT` (required) | `OUTPUT` (optional) | jixel-cli derives `INPUT.jxl` when omitted (intentional superset; every cjxl invocation still works) |
+| `INPUT` (file) | `INPUT` = `-` | jixel-cli extension: reads the image bytes from stdin (issue #2) |
+| `OUTPUT` (file) | `OUTPUT` = `-` | jixel-cli extension: writes the JXL bytes to stdout (issue #2); all status output goes to stderr, so stdout stays binary-clean |
+
+### stdin/stdout pipes (`-`, issue #2)
+
+`-` is the pipe convention: `jixel-cli - out.jxl` (stdin → file),
+`jixel-cli photo.png -` (file → stdout), `jixel-cli - -` (stdin → stdout).
+The whole input is still read into memory and encoded as one image — this is
+pipe support, **not** streaming encode/decode: cjxl's
+`--streaming_input/output` remains deliberately absent (no jixel API) and is
+a different, larger job.
+
+Bare `jixel-cli -` with no `OUTPUT` is an error asking for an explicit
+output: no file name can be derived from stdin, and silently defaulting to
+stdout would discard the "no output" safety net for a typo'd invocation.
+File-path flags (`--exif`, `--xmp`, `--icc-profile`, `--gain-map`) stay
+file-based; only the positional `INPUT`/`OUTPUT` accept `-`.
+
+Windows binary mode: Rust's `std::io::Stdin`/`Stdout` read and write via the
+Win32 `ReadFile`/`WriteFile` APIs, not the C runtime stdio, so there is no
+CRT text-mode CRLF translation to disable — piped stdin/stdout are already
+binary. This has **not** been verified on a Windows host (the implementation
+was built and pipe-tested on Linux); the Windows run is still an open check.
+When capturing stdout in PowerShell, use `cmd /c "... > out.jxl"` — PowerShell
+`>` re-encodes binary output.
 
 ## Flags implemented with cjxl semantics
 
@@ -130,6 +155,10 @@ all modular tuning (`-I`, `-C`, `-g`, `-P`, `-E`, `-X`, `-Y`,
 `--disable_output`, `--num_reps`, `--frame_indexing`,
 `--jpeg_reconstruction_cfl`, `--allow_expert_options`,
 `--disable_perceptual_optimizations`.
+
+Note: `--streaming_input/output` (true streaming encode/decode) is distinct
+from the `-` stdin/stdout pipes above — `-` still buffers the whole image in
+memory and encodes it as one shot, exactly like a file input.
 
 Passing an unknown flag exits 1 with clap's message (never silently ignored).
 
