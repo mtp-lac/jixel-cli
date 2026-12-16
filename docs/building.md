@@ -27,6 +27,26 @@ Its release notes record the source commit, and its binary reports `X.Y.Z`.
 Both channels can be selected manually using the workflow's `channel` input.
 Each release verifies the manifest, resolved library, and binary versions.
 
+Stable releases also publish `jixel-cli` to crates.io from the corresponding
+`vX.Y.Z` tag. Nightly releases never publish crates. The repository must have a
+`CARGO_REGISTRY_TOKEN` Actions secret containing a crates.io API token with
+publish access to `jixel-cli`.
+
+Every stable poll checks crates.io, including when the GitHub release already
+exists. Already published versions are skipped; missing versions are recovered
+from the release tag after verifying a published stable GitHub release exists.
+Failed builds and failed releases do not publish crates. After fixing a missing
+or expired token, rerun the failed publishing job or wait for the next stable
+poll.
+
+The prepare job checks publishing conditions and shell error handling before
+releasing. Run these regression checks locally with PyYAML installed:
+
+```powershell
+python -m pip install PyYAML==6.0.3
+python .github/scripts/test_release.py
+```
+
 ## Building & testing
 
 ```powershell
