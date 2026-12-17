@@ -38,8 +38,12 @@ file-based; only the positional `INPUT`/`OUTPUT` accept `-`.
 Windows binary mode: Rust's `std::io::Stdin`/`Stdout` read and write via the
 Win32 `ReadFile`/`WriteFile` APIs, not the C runtime stdio, so there is no
 CRT text-mode CRLF translation to disable — piped stdin/stdout are already
-binary. This has **not** been verified on a Windows host (the implementation
-was built and pipe-tested on Linux); the Windows run is still an open check.
+binary. Verified on Windows on 2026-12-09: the `run-tests.ps1` pipe cases
+(stdin→file, file→stdout, stdin→stdout, JPEG via stdin, and the bare-`-` /
+empty-stdin error cases, all through `cmd /c` redirection) passed as part of
+a 103/103 run on jixel 0.5.16. The one case with no Windows coverage is
+stdout write failure (broken pipe), which is timing-dependent there; it is
+covered by the Linux broken-pipe check and the `write_output` error path.
 When capturing stdout in PowerShell, use `cmd /c "... > out.jxl"` — PowerShell
 `>` re-encodes binary output.
 

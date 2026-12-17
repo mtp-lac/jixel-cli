@@ -231,8 +231,8 @@ fn input_display(args: &Args) -> String {
 ///
 /// Note on Windows: Rust's `std::io::Stdin` reads via the Win32 `ReadFile`
 /// API, not the C runtime stdio, so there is no CRT text-mode CRLF
-/// translation to disable — piped stdin is already binary. (Not verified on
-/// a Windows host here; see docs/cjxl-alignment.md.)
+/// translation to disable — piped stdin is already binary. (Verified on
+/// Windows: `run-tests.ps1` pipe cases, 103/103 on 2026-12-09.)
 fn read_input(args: &Args) -> Result<Vec<u8>> {
     if is_dash(&args.input) {
         let mut buf = Vec::new();
@@ -252,8 +252,8 @@ fn read_input(args: &Args) -> Result<Vec<u8>> {
 ///
 /// Note on Windows: Rust's `std::io::Stdout` writes via the Win32
 /// `WriteFile` API, not the C runtime stdio, so there is no CRT text-mode
-/// CRLF translation to disable — piped stdout is already binary. (Not
-/// verified on a Windows host here; see docs/cjxl-alignment.md.)
+/// CRLF translation to disable — piped stdout is already binary. (Verified
+/// on Windows: `run-tests.ps1` pipe cases, 103/103 on 2026-12-09.)
 fn write_output(target: &OutputTarget, bytes: &[u8]) -> Result<()> {
     match target {
         OutputTarget::Stdout => {
