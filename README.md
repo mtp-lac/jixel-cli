@@ -57,9 +57,9 @@ only, not streaming encode/decode: there is no `--streaming_input/output`
 
 On Windows, piped stdin/stdout are binary-safe: Rust reads/writes them via
 the Win32 `ReadFile`/`WriteFile` APIs, not the C runtime stdio, so there is
-no text-mode CRLF translation to disable. (Binary-mode behaviour on a
-Windows host has not been verified in this checkout's Linux CI run; see the
-alignment doc.)
+no text-mode CRLF translation to disable. (Verified on Windows on
+2026-12-09: the `run-tests.ps1` pipe cases passed in a 103/103 run on
+jixel 0.5.16; see the alignment doc.)
 
 ## Options
 

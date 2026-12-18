@@ -4,6 +4,11 @@ version = "0.5.16"
 edition = "2024"
 description = "CLI adapter for jixel JPEG XL encoder"
 license = "BSD-3-Clause OR Apache-2.0"
+repository = "https://github.com/mtp-lac/jixel-cli"
+homepage = "https://github.com/mtp-lac/jixel-cli"
+keywords = ["jpeg-xl", "jxl", "image", "encoder", "cjxl"]
+categories = ["command-line-utilities", "encoding"]
+rust-version = "1.94"
 
 [dependencies]
 jixel = { version = "=0.5.16", features = ["avx", "sse", "splines"] }
