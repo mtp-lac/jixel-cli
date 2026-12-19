@@ -169,9 +169,10 @@ Passing an unknown flag exits 1 with clap's message (never silently ignored).
 ## Input-format note
 
 cjxl reads PNG/JPEG/GIF/PNM (+APNG) and JXL; jixel-cli reads whatever the
-`image` crate decodes (PNG, JPEG, GIF, BMP, TIFF, WebP, EXR, HDR, …) but not
-PPM/PGM/PNM — raw PNM has no decoder here, and `-x` color hints are the
-main use case for it in cjxl.
+`image` crate decodes (PNG, JPEG, GIF, BMP, TIFF, WebP, EXR, HDR, …) plus
+JXL via `jxl-oxide` (decoded to pixels, first frame only; no JXL transcode
+path), but not PPM/PGM/PNM — raw PNM has no decoder here, and `-x` color
+hints are the main use case for it in cjxl.
 
 ## Known behavioral differences (jixel library limits)
 

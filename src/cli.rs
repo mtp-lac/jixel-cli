@@ -30,7 +30,7 @@ fn bounded_f32(min: f32, max: f32) -> impl Fn(&str) -> Result<f32, String> + Clo
     about = "JPEG XL encoder (cjxl-compatible CLI on top of jixel)"
 )]
 pub struct Args {
-    /// the input image (PNG, JPEG, GIF, PNM, WebP, EXR, ...).
+    /// the input image (PNG, JPEG, GIF, JXL, WebP, EXR, ...).
     /// Use `-` to read the image from stdin (e.g. in a pipe).
     pub input: PathBuf,
 

@@ -19,6 +19,7 @@ use jixel::{
     EncodeConfig, FlMeta, GainMap, GainMapFloats, IsoGainMap, JpegTranscodeConfig,
     Orientation, distance_from_quality, encode_jpeg_lossless_with_config,
 };
+use jxl_oxide::integration::JxlDecoder;
 
 use cli::{Args, ModularArg};
 
@@ -247,6 +248,30 @@ fn read_input(args: &Args) -> Result<Vec<u8>> {
     }
 }
 
+/// True for JPEG XL input: a bare codestream (`0xFF 0x0A`) or an ISO BMFF
+/// container starting with the 12-byte JXL signature box.
+fn is_jxl(bytes: &[u8]) -> bool {
+    const CONTAINER_SIG: [u8; 12] = [
+        0x00, 0x00, 0x00, 0x0C, b'J', b'X', b'L', b' ', 0x0D, 0x0A, 0x87, 0x0A,
+    ];
+    bytes.starts_with(&[0xFF, 0x0A]) || bytes.starts_with(&CONTAINER_SIG)
+}
+
+/// Decode image bytes to pixels. JXL is decoded with jxl-oxide (the `image`
+/// crate has no JPEG XL decoder); everything else goes through `image`.
+fn load_image(bytes: &[u8], context: &str) -> Result<DynamicImage> {
+    if is_jxl(bytes) {
+        let decoder = JxlDecoder::new(std::io::Cursor::new(bytes))
+            .context("initializing JPEG XL decoder")
+            .with_context(|| context.to_string())?;
+        DynamicImage::from_decoder(decoder)
+            .context("decoding JPEG XL image")
+            .with_context(|| context.to_string())
+    } else {
+        image::load_from_memory(bytes).with_context(|| context.to_string())
+    }
+}
+
 /// Write the encoded JXL bytes: to stdout when OUTPUT is `-` (binary write +
 /// flush), else to a file.
 ///
@@ -317,8 +342,10 @@ fn run(args: &Args) -> Result<()> {
         return Ok(());
     }
 
-    let img = image::load_from_memory(&file_bytes)
-        .with_context(|| format!("Getting pixel data failed: {}", input_display(args)))?;
+    let img = load_image(
+        &file_bytes,
+        &format!("Getting pixel data failed: {}", input_display(args)),
+    )?;
     let pixels = (img.width() as usize) * (img.height() as usize);
 
     if args.verbose > 0 {
@@ -449,8 +476,10 @@ fn encode_config(args: &Args, coding: &Coding) -> Result<EncodeConfig> {
 fn build_gain_map(args: &Args, gm_path: &PathBuf) -> Result<GainMap> {
     let gm_bytes = std::fs::read(gm_path)
         .with_context(|| format!("Failed to read gain map file: {}", gm_path.display()))?;
-    let gm_img = image::load_from_memory(&gm_bytes)
-        .with_context(|| format!("Failed to load gain map image: {}", gm_path.display()))?;
+    let gm_img = load_image(
+        &gm_bytes,
+        &format!("Failed to load gain map image: {}", gm_path.display()),
+    )?;
 
     let (width, height) = (gm_img.width() as usize, gm_img.height() as usize);
 
@@ -931,5 +960,24 @@ mod tests {
     fn write_output_to_missing_directory_errors() {
         let target = OutputTarget::File(PathBuf::from("/nonexistent-dir-xyz/out.jxl"));
         assert!(write_output(&target, b"x").is_err());
+    }
+
+    #[test]
+    fn detects_jxl_bare_and_container() {
+        assert!(is_jxl(&[0xFF, 0x0A, 0x00]));
+        assert!(is_jxl(&[
+            0x00, 0x00, 0x00, 0x0C, b'J', b'X', b'L', b' ', 0x0D, 0x0A, 0x87, 0x0A
+        ]));
+        assert!(!is_jxl(&[0xFF, 0xD8, 0xFF])); // JPEG
+        assert!(!is_jxl(b"\x89PNG\r\n\x1a\n"));
+        assert!(!is_jxl(&[0xFF]));
+    }
+
+    #[test]
+    fn loads_jxl_input_pixels() {
+        let bytes = include_bytes!("../test-images/rgb.jxl");
+        let img = load_image(bytes, "test-images/rgb.jxl").expect("JXL fixture decodes");
+        assert!(img.width() > 0 && img.height() > 0);
+        assert!(img.color().has_color());
     }
 }
