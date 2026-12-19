@@ -21,3 +21,7 @@ Thumbs.db
 
 # Test outputs
 test-output/
+
+# Local agent instructions
+AGENTS.md
+docs/agents/
