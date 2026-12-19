@@ -61,12 +61,12 @@ Test rig:
 ```powershell
 .\gen-test-images.ps1                        # 8-bit PNG/JPEG fixtures
 cargo run --release --example gen16          # 16-bit/float fixtures
-.\run-tests.ps1                              # 86-case cjxl-syntax matrix
-cargo run --release --example verify         # 53 decode checks (jxl-oxide)
+.\run-tests.ps1                              # 107-case cjxl-syntax matrix
+cargo run --release --example verify         # 59 decode checks (jxl-oxide)
 ```
 
 `verify` decodes every output with **jxl-oxide** (independent pure-Rust
-decoder, dev-dependency): 21 lossless streams must round-trip **bit-exact**
-(including 32-bit float RGB and RGBA, and every effort tier), lossy streams must
-decode with sane PSNR. Last run: **86/86 encode cases, 53/53 verification
-cases**.
+decoder, also the JXL input decoder): 22 lossless streams must round-trip
+**bit-exact** (including 32-bit float RGB and RGBA, every effort tier, and
+JXL input), lossy streams must decode with sane PSNR. Last run: **107/107
+encode cases, 59/59 verification cases**.

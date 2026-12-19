@@ -303,6 +303,17 @@ const CASES: &[Case] = &[
         jxl: "test-output/rgbaf-lossy.jxl",
         expect: Expect::Report,
     },
+    // ---- JXL input (pixel decode via jxl-oxide) ----
+    Case {
+        src: "test-images/rgb.jxl",
+        jxl: "test-output/jxl-input-lossless.jxl",
+        expect: Expect::Exact,
+    },
+    Case {
+        src: "test-images/rgb.jxl",
+        jxl: "test-output/jxl-input-lossy.jxl",
+        expect: Expect::Report,
+    },
     // ---- JPEG paths ----
     Case {
         src: "test-images/rgb.jpg",
@@ -447,8 +458,18 @@ fn exact_mismatch(src: &DynamicImage, dec: &DynamicImage) -> Option<String> {
     }
 }
 
+/// Source fixture loader: `.jxl` fixtures go through jxl-oxide, the rest
+/// through the `image` crate (which has no JXL decoder).
+fn load_source(path: &str) -> Result<DynamicImage, String> {
+    if path.to_ascii_lowercase().ends_with(".jxl") {
+        decode_jxl(path)
+    } else {
+        image::open(path).map_err(|e| format!("source open: {e}"))
+    }
+}
+
 fn run_case(case: &Case) -> Result<String, String> {
-    let src = image::open(case.src).map_err(|e| format!("source open: {e}"))?;
+    let src = load_source(case.src)?;
     let dec = decode_jxl(case.jxl)?;
 
     if case.expect == Expect::DecodeOnly {

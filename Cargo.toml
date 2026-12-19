@@ -13,6 +13,7 @@ rust-version = "1.94"
 [dependencies]
 jixel = { version = "=0.5.17", features = ["avx", "sse", "splines"] }
 image = "0.25"
+jxl-oxide = { version = "0.12.6", features = ["image"] }
 clap = { version = "4.5", features = ["derive"] }
 anyhow = "1.0"
 
@@ -27,6 +28,3 @@ codegen-units = 1
 panic = "abort"
 strip = true
 debug = false
-
-[dev-dependencies]
-jxl-oxide = { version = "0.12.6", features = ["image"] }

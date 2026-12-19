@@ -107,6 +107,11 @@ Run-Case "rgbf-lossless"     @("test-images\rgbf.exr", "$dir\rgbf-lossless.jxl",
 Run-Case "rgbaf-lossless"    @("test-images\rgbaf.exr", "$dir\rgbaf-lossless.jxl", "-d", "0")
 Run-Case "rgbaf-lossy"       @("test-images\rgbaf.exr", "$dir\rgbaf-lossy.jxl")
 
+# --- JXL input (pixel decode via jxl-oxide) ---
+Run-Case "jxl-input-lossy"    @("test-images\rgb.jxl", "$dir\jxl-input-lossy.jxl")
+Run-Case "jxl-input-lossless" @("test-images\rgb.jxl", "$dir\jxl-input-lossless.jxl", "-q", "100")
+Run-Case "jxl-input-fl"       @("test-images\rgb.jxl", "$dir\jxl-input-fl.jxl", "--fast-lossless")
+
 # --- JPEG behavior (cjxl semantics) ---
 Run-Case "jpeg-implicit"     @("test-images\rgb.jpg", "$dir\jpeg-implicit.jxl") -Sig "container"
 Run-Case "jpeg-pixels"       @("test-images\rgb.jpg", "$dir\jpeg-pixels.jxl", "-j", "0")
@@ -146,6 +151,7 @@ Run-PipeCase "pipe-stdin-file"   "$exe - $dir\pipe-stdin-file.jxl --quiet < $img
 Run-PipeCase "pipe-file-stdout"  "$exe $img - --quiet > $dir\pipe-file-stdout.jxl" "$dir\pipe-file-stdout.jxl"
 Run-PipeCase "pipe-stdin-stdout" "$exe - - --quiet < $img > $dir\pipe-stdin-stdout.jxl" "$dir\pipe-stdin-stdout.jxl"
 Run-PipeCase "pipe-jpeg-stdin"   "$exe - $dir\pipe-jpeg-stdin.jxl --quiet < test-images\rgb.jpg" "$dir\pipe-jpeg-stdin.jxl" -Sig "container"
+Run-PipeCase "pipe-jxl-stdin"    "$exe - $dir\pipe-jxl-stdin.jxl --quiet < test-images\rgb.jxl" "$dir\pipe-jxl-stdin.jxl"
 # error cases: bare `-` needs an explicit OUTPUT; empty stdin has no image
 Run-PipeCase "err-bare-dash"     "$exe - --quiet" "" -Fail
 Run-PipeCase "err-empty-stdin"   "$exe - $dir\neg-pipe1.jxl --quiet < NUL" "" -Fail
