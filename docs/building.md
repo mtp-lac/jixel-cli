@@ -17,10 +17,11 @@ python .github/scripts/version.py --sync 0.5.9
 python .github/scripts/version.py                # checks alignment
 ```
 
-The release workflow polls upstream stable releases every three hours, syncs
+Stable releases run only when you manually select `stable` in the Release workflow.
+The workflow checks the latest upstream stable release, syncs
 both versions, and publishes `vX.Y.Z` with a
 `jixel-cli-jxl-X.Y.Z-windows-x86_64.zip` asset. It also builds the current `main`
-once a day as the rolling `nightly` prerelease, with a
+daily at 00:30 UTC as the rolling `nightly` prerelease, with a
 `jixel-cli-jxl-X.Y.Z-nightly-windows-x86_64.zip` asset. Nightly refers to the
 CLI snapshot; it uses the same pinned crates.io library as the stable build.
 Its release notes record the source commit, and its binary reports `X.Y.Z`.
@@ -32,12 +33,12 @@ Stable releases also publish `jixel-cli` to crates.io from the corresponding
 `CARGO_REGISTRY_TOKEN` Actions secret containing a crates.io API token with
 publish access to `jixel-cli`.
 
-Every stable poll checks crates.io, including when the GitHub release already
+Each manual stable release checks crates.io, including when the GitHub release already
 exists. Already published versions are skipped; missing versions are recovered
 from the release tag after verifying a published stable GitHub release exists.
 Failed builds and failed releases do not publish crates. After fixing a missing
-or expired token, rerun the failed publishing job or wait for the next stable
-poll.
+or expired token, rerun the failed publishing job or start another
+manual stable run.
 
 The prepare job checks publishing conditions and shell error handling before
 releasing. Run these regression checks locally with PyYAML installed and Bash on PATH.

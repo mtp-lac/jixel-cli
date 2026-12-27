@@ -17,12 +17,13 @@ class PublishCrateTests(unittest.TestCase):
     def setUp(self):
         workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
         self.assertTrue("publish-crate" in workflow["jobs"], "Release workflow must publish crates")
+        self.workflow = workflow
         self.job = workflow["jobs"]["publish-crate"]
 
     def step(self, name):
         return next(step for step in self.job["steps"] if step.get("name") == name)
 
-    def eligible(self, channel, action, prepare, release, cancelled=False):
+    def eligible(self, channel, prepare, release, cancelled=False, event="workflow_dispatch"):
         condition = self.job["if"].strip().removeprefix("${{").removesuffix("}}")
         # GitHub implicitly requires success() unless a status function is present.
         if not re.search(r"\b(always|cancelled|failure|success)\(", condition):
@@ -32,30 +33,44 @@ class PublishCrateTests(unittest.TestCase):
         condition = re.sub(r"!(?!=)", " not ", condition)
         needs = SimpleNamespace(
             prepare=SimpleNamespace(
-                result=prepare, outputs=SimpleNamespace(channel=channel, action=action)
+                result=prepare, outputs=SimpleNamespace(channel=channel)
             ),
             release=SimpleNamespace(result=release),
         )
         return bool(eval(f"({condition})", {"__builtins__": {}}, {
-            "needs": needs, "always": lambda: True,
+            "github": SimpleNamespace(event_name=event), "needs": needs, "always": lambda: True,
             "cancelled": lambda: cancelled,
             "success": lambda: prepare == release == "success",
         }))
 
-    def test_new_stable_and_existing_release_recovery(self):
-        self.assertTrue(self.eligible("stable", "release", "success", "success"))
-        self.assertTrue(self.eligible("stable", "skip", "success", "skipped"))
+    def test_only_manual_stable_can_publish(self):
+        self.assertTrue(self.eligible("stable", "success", "success"))
+        for channel in ("nightly", "stable"):
+            self.assertFalse(self.eligible(channel, "success", "success", event="schedule"))
+
+    def test_schedule_always_selects_nightly(self):
+        triggers = self.workflow.get("on", self.workflow.get(True))  # PyYAML reads the unquoted key on as True.
+        self.assertEqual(triggers["schedule"], [{"cron": "30 0 * * *"}])
+        steps = self.workflow["jobs"]["prepare"]["steps"]
+        script = next(s["run"] for s in steps if s.get("id") == "prepare")
+        routing = script.split("VERSION=$(python", 1)[0]
+        for event, requested, expected in [("schedule", "stable", "nightly"),
+                                           ("workflow_dispatch", "stable", "stable"),
+                                           ("workflow_dispatch", "nightly", "nightly")]:
+            result = self.run_shell(routing + 'echo "$CHANNEL"', EVENT_NAME=event,
+                                    REQUESTED_CHANNEL=requested)
+            self.assertEqual(result.stdout.strip(), expected, result.stderr)
 
     def test_nightly_failed_and_cancelled_runs_do_not_publish(self):
-        for channel, action, prepare, release, cancelled in [
-            ("nightly", "release", "success", "success", False),
-            ("stable", "release", "failure", "skipped", False),
-            ("stable", "release", "success", "failure", False),
-            ("stable", "release", "success", "skipped", False),
-            ("stable", "skip", "success", "skipped", True),
+        for channel, prepare, release, cancelled in [
+            ("nightly", "success", "success", False),
+            ("stable", "failure", "skipped", False),
+            ("stable", "success", "failure", False),
+            ("stable", "success", "skipped", False),
+            ("stable", "success", "success", True),
         ]:
-            with self.subTest(channel=channel, action=action, release=release):
-                self.assertFalse(self.eligible(channel, action, prepare, release, cancelled))
+            with self.subTest(channel=channel, release=release):
+                self.assertFalse(self.eligible(channel, prepare, release, cancelled))
 
     def test_publishes_the_release_tag(self):
         checkout = next(s for s in self.job["steps"] if s.get("uses", "").startswith("actions/checkout@"))

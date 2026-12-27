@@ -7,6 +7,10 @@ dependency, and the command-line interface follows **libjxl's
 jixel's API can express them. See [docs/cjxl-alignment.md](<docs/cjxl-alignment.md>)
 for the full diff.
 
+[Download the nightly Windows build](https://github.com/mtp-lac/jixel-cli/releases/tag/nightly)
+for the latest changes on `main`. Nightly builds are GitHub prereleases and
+are never published to crates.io.
+
 ## Usage
 
 ```

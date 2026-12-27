@@ -11,8 +11,6 @@ on:
           - nightly
         default: stable
   schedule:
-    # Poll stable upstream releases every three hours; publish nightly daily.
-    - cron: '0 */3 * * *'
     - cron: '30 0 * * *'
 
 permissions:
@@ -29,7 +27,6 @@ jobs:
   prepare:
     runs-on: ubuntu-latest
     outputs:
-      action: ${{ steps.prepare.outputs.action }}
       channel: ${{ steps.prepare.outputs.channel }}
       version: ${{ steps.prepare.outputs.version }}
       sha: ${{ steps.prepare.outputs.sha }}
@@ -52,16 +49,14 @@ jobs:
         env:
           GH_API_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           EVENT_NAME: ${{ github.event_name }}
-          SCHEDULE: ${{ github.event.schedule }}
           REQUESTED_CHANNEL: ${{ inputs.channel }}
         run: |
           set -euo pipefail
-          CHANNEL=${REQUESTED_CHANNEL:-stable}
-          if [ "$SCHEDULE" = '30 0 * * *' ]; then
-            CHANNEL=nightly
+          CHANNEL=nightly
+          if [ "$EVENT_NAME" = workflow_dispatch ]; then
+            CHANNEL=$REQUESTED_CHANNEL
           fi
           VERSION=$(python .github/scripts/version.py)
-          ACTION=release
 
           if [ "$CHANNEL" = stable ]; then
             api_get() {
@@ -91,31 +86,22 @@ jobs:
               sys.exit(f"Upstream {upstream} is older than the pinned version {current}")
           PY
             VERSION=$UPSTREAM
-            if [ "$EVENT_NAME" != workflow_dispatch ] && \
-               git ls-remote --exit-code --tags origin "refs/tags/v${VERSION}" > /dev/null; then
-              ACTION=skip
-            fi
-
-            if [ "$ACTION" = release ]; then
-              python .github/scripts/version.py --sync "$VERSION"
-              if ! git diff --quiet -- Cargo.toml; then
-                git config user.name "github-actions[bot]"
-                git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-                git add Cargo.toml
-                git commit -m "Update CLI and jixel to ${VERSION}"
-                git push origin HEAD:main
-              fi
+            python .github/scripts/version.py --sync "$VERSION"
+            if ! git diff --quiet -- Cargo.toml; then
+              git config user.name "github-actions[bot]"
+              git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+              git add Cargo.toml
+              git commit -m "Update CLI and jixel to ${VERSION}"
+              git push origin HEAD:main
             fi
           fi
 
-          echo "action=$ACTION" >> "$GITHUB_OUTPUT"
           echo "channel=$CHANNEL" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
   build:
     needs: prepare
-    if: needs.prepare.outputs.action == 'release'
     runs-on: windows-latest
     steps:
       # Build exactly the commit prepared above, including any version sync.
@@ -271,12 +257,10 @@ jobs:
 
   publish-crate:
     needs: [prepare, release]
-    # A scheduled poll must recover missing crates even when the release tag exists.
     if: >-
-      ${{ !cancelled() && needs.prepare.result == 'success' &&
-          needs.prepare.outputs.channel == 'stable' &&
-          (needs.release.result == 'success' ||
-           (needs.prepare.outputs.action == 'skip' && needs.release.result == 'skipped')) }}
+      ${{ !cancelled() && github.event_name == 'workflow_dispatch' &&
+          needs.prepare.result == 'success' && needs.prepare.outputs.channel == 'stable' &&
+          needs.release.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
