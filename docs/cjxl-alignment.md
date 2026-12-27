@@ -27,7 +27,10 @@ in the destination directory and closes it before replacing the output.
 Other hard links retain the old contents. An output symlink to an unrelated
 file is replaced at the link itself. Permissions and attributes may change.
 Windows can reject replacement when a handle denies delete sharing. The old
-output survives a failed rename.
+output survives a failed rename. With `--no-clobber`, the CLI refuses any
+existing destination (including dangling links) before reading input and
+uses a non-overwriting commit to protect files created during encoding.
+This extension requires a file destination.
 
 ### stdin/stdout pipes (`-`, issue #2)
 
@@ -54,7 +57,26 @@ and exit code 1.
 When capturing stdout in PowerShell, use `cmd /c "... > out.jxl"` — PowerShell
 `>` re-encodes binary output.
 
+### Reporting extensions
+
+| Option | stdout | stderr |
+|---|---|---|
+| Default or `--quiet` | JXL only for output `-` | Existing status or minimal diagnostics |
+| `--stats` | JXL only for output `-` | Detailed statistics after success, compatible with `-v` |
+| `--json` | One UTF-8 JSON line for file output only | Actionable warnings and errors |
+
+Both report flags conflict with each other and `--quiet`. JSON also conflicts
+with verbose mode and binary stdout. The CLI rejects these combinations
+before reading stdin. Reports follow file commit or stdout flush. A failed
+report write exits 1 and leaves completed output intact. See the
+[schema and timing definitions](../README.md#reports).
+
 ## Flags implemented with cjxl semantics
+
+`-h` groups the primary spellings below. `--help` adds usage details.
+For multiword names, hyphens and underscores are aliases. For example,
+`--strip-alpha` and `--strip_alpha` set the same option, with the same
+bounds and duplicate checks. The convention applies to names only.
 
 | Flag | cjxl meaning | jixel-cli status |
 |------|--------------|------------------|
@@ -127,9 +149,10 @@ they are rejected rather than ignored at lossless, with `--fast-lossless`, and o
 the lossless-JPEG-transcode path.
 
 `--exif <FILE>` and `--xmp <FILE>` embed raw EXIF/TIFF and XMP payloads in
-`Exif` / `xml ` container boxes (jixel `EncodeConfig::with_exif` /
-`with_xmp`). Both force the container form, matching cjxl's behaviour when
-metadata is present.
+`Exif` / `xml ` container boxes on both pixel paths. Use TIFF bytes without
+an offset or APP1 prefix and the original XML packet without a box header.
+The CLI passes these bytes to `EncodeConfig` or `FlMeta` unchanged. Either
+sidecar forces a container. Automatic metadata extraction is outside this mode.
 
 `--gain-map <FILE>` attaches an HDR gain map (jixel `GainMap`, `IsoGainMap`,
 `GainMapFloats`). The gain map image is loaded like the primary input, encoded
@@ -160,7 +183,7 @@ accepted, and an unknown flag is not silently ignored either - it exits 1.
 
 ## cjxl flags deliberately absent (no jixel API)
 
-`-a/--alpha_distance`, `--group_order`, `--center_x/--center_y`,
+`-a/--alpha_distance`, `--center_x/--center_y`,
 `--dec-hints (-x)`, `--photon_noise_iso`,
 `--resampling/--ec_resampling`, `--epf`, `--gaborish`, `--noise`,
 `--keep_invisible`, `--premultiply`, `--override_bitdepth`,
@@ -214,12 +237,13 @@ hints are the main use case for it in cjxl.
 
 The CLI passes the thread limit via `FlMeta` for every color preset. Small
 images can use fewer workers. A single 256 × 256 group runs on the calling
-thread. The summary omits the thread count.
+thread. The default summary omits the thread count. Detailed reports give the configured limit.
 
 | Options | Fast lossless behavior |
 |---|---|
 | `--strip_alpha`, `--color-space`, `--icc-profile`, `--orientation`, `--num_threads` | supported |
 | `-d`, `-q`, `--lossless`, `-e`, `-m`, `-p`, `--patches`, `--splines`, `--dots` | rejected |
 | Nonzero `--faster_decoding` or `--intensity_target` | rejected |
-| `--exif`, `--xmp`, `--gain-map` | rejected by the CLI |
+| `--exif`, `--xmp` | supplied sidecars supported |
+| `--gain-map` | rejected by the CLI |
 | `--progressive_dc`, `--progressive_dc_levels`, non-default `--group_order`, `--arbiter` or `--coding-transform` | rejected |

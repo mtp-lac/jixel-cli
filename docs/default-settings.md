@@ -24,7 +24,10 @@ are documented in its `EncodeConfig::default()` and related `Default` impls.
 | `--arbiter` | `ssimulacra2` (jixel default) |
 | `--coding-transform` | `xyb` (jixel default) |
 | `--faster_decoding` | 0 → `DecodingSpeed::Slow` |
-| `--strip_alpha` | -1 (encoder chooses) |
+| `--strip_alpha` | -1 keeps lossless alpha and removes fully opaque lossy alpha. Gain maps always discard alpha. |
+| `--no-clobber` | Off. Replace unrelated files after successful staging. |
+| `--stats`, `--json` | Off. The routine summary goes to stderr. |
+| `--exif`, `--xmp` | Unset. Both pixel paths accept explicit sidecars. |
 | `--num_threads` | -1 (machine parallelism) for all three encoders. 0 and 1 select one worker. |
 | `--intensity_target` | 0 (auto) |
 | `--color-space` | `srgb` for pixels, including fast lossless. Explicit overrides require `-j 0` for JPEG. |

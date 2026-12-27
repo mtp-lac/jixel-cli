@@ -7,6 +7,9 @@
 #![forbid(unsafe_code)]
 
 mod cli;
+mod report;
+
+use report::Encoded;
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -67,11 +70,6 @@ fn resolve_coding(args: &Args, file_bytes: &[u8]) -> Result<Coding> {
         );
     }
 
-    let pixel_metadata = [
-        (args.exif.is_some(), "--exif"),
-        (args.xmp.is_some(), "--xmp"),
-        (args.gain_map.is_some(), "--gain-map"),
-    ];
     // Keep unsupported controls out of the separate fast-lossless path.
     if args.fast_lossless {
         if args.distance.is_some() || args.quality.is_some() || args.lossless {
@@ -94,10 +92,8 @@ fn resolve_coding(args: &Args, file_bytes: &[u8]) -> Result<Coding> {
                 "--progressive_dc_levels",
             ),
             (!args.group_order_is_default(), "--group_order"),
-        ]
-        .into_iter()
-        .chain(pixel_metadata)
-        {
+            (args.gain_map.is_some(), "--gain-map"),
+        ] {
             if is_set {
                 bail!("{flag} is not supported with --fast-lossless.");
             }
@@ -124,10 +120,10 @@ fn resolve_coding(args: &Args, file_bytes: &[u8]) -> Result<Coding> {
             (args.icc_profile.is_some(), "--icc-profile"),
             (args.orientation.is_some(), "--orientation"),
             (args.color_space.is_some(), "--color-space"),
-        ]
-        .into_iter()
-        .chain(pixel_metadata)
-        {
+            (args.exif.is_some(), "--exif"),
+            (args.xmp.is_some(), "--xmp"),
+            (args.gain_map.is_some(), "--gain-map"),
+        ] {
             if is_set {
                 bail!(
                     "{flag} is not supported during JPEG transcoding. Use -j 0 to encode \
@@ -296,7 +292,7 @@ fn load_image(bytes: &[u8], context: &str) -> Result<DynamicImage> {
 /// Note on Windows: Rust's `std::io::Stdout` writes via the Win32
 /// `WriteFile` API, not the C runtime stdio, so there is no CRT text-mode
 /// CRLF translation to disable. Piped stdout is already binary.
-fn write_output(target: &OutputTarget, bytes: &[u8]) -> Result<()> {
+fn write_output(target: &OutputTarget, bytes: &[u8], no_clobber: bool) -> Result<()> {
     match target {
         OutputTarget::Stdout => {
             let stdout = std::io::stdout();
@@ -315,19 +311,52 @@ fn write_output(target: &OutputTarget, bytes: &[u8]) -> Result<()> {
                 .and_then(|()| staged.flush())
                 .with_context(|| format!("Could not write jxl file: {}", path.display()))?;
             // Close before replacement. TempPath cleans up on any rename error.
-            staged
-                .into_temp_path()
-                .persist(path)
-                .map_err(|e| e.error)
-                .with_context(|| format!("Could not replace output: {}", path.display()))
+            let staged = staged.into_temp_path();
+            if no_clobber {
+                // A competing writer may have won since preflight.
+                match staged.persist_noclobber(path) {
+                    Ok(()) => Ok(()),
+                    Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                        bail!("Output '{}' already exists (--no-clobber).", path.display());
+                    }
+                    Err(e) => Err(e.error)
+                        .with_context(|| format!("Could not create output: {}", path.display())),
+                }
+            } else {
+                staged
+                    .persist(path)
+                    .map_err(|e| e.error)
+                    .with_context(|| format!("Could not replace output: {}", path.display()))
+            }
         }
     }
 }
 
-fn check_output(input: &Path, target: &OutputTarget) -> Result<()> {
+fn check_output(input: &Path, target: &OutputTarget, no_clobber: bool) -> Result<()> {
     let OutputTarget::File(output) = target else {
+        if no_clobber {
+            bail!("--no-clobber requires a file destination, not stdout.");
+        }
         return Ok(());
     };
+    if no_clobber {
+        // Inspect the directory entry itself, including dangling symlinks.
+        match std::fs::symlink_metadata(output) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
+                return Err(e).with_context(|| format!("Checking output: {}", output.display()));
+            }
+            Ok(_) => {
+                if !is_dash(input) && input.is_file() && output.is_file() {
+                    check_distinct(input, output)?;
+                }
+                bail!(
+                    "Output '{}' already exists (--no-clobber).",
+                    output.display()
+                );
+            }
+        }
+    }
     // Never open a FIFO for comparison or replace a device with a staged file.
     let destination = match std::fs::metadata(output) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -348,6 +377,10 @@ fn check_output(input: &Path, target: &OutputTarget) -> Result<()> {
     {
         return Ok(());
     }
+    check_distinct(input, output)
+}
+
+fn check_distinct(input: &Path, output: &Path) -> Result<()> {
     if same_file::is_same_file(input, output).with_context(|| {
         format!(
             "Comparing input '{}' and output '{}'",
@@ -369,77 +402,93 @@ fn run(args: &Args) -> Result<()> {
     let start = Instant::now();
 
     let out_target = resolve_output(args)?;
-    check_output(&args.input, &out_target)?;
+    if args.json && matches!(out_target, OutputTarget::Stdout) {
+        bail!("--json requires a file destination. Use --stats for binary stdout.");
+    }
+    check_output(&args.input, &out_target, args.no_clobber)?;
     let file_bytes = read_input(args)?;
+    let input_bytes = file_bytes.len();
     let coding = resolve_coding(args, &file_bytes)?;
-
-    if !args.quiet {
+    let routine = !args.quiet && !args.json && !args.stats;
+    if routine {
         eprintln!("JPEG XL encoder jixel-cli {}", env!("CARGO_PKG_VERSION"));
     }
-
-    // ---- cjxl JPEG lossless transcode path ----
-    if coding.lossless_jpeg {
-        if args.lossless_jpeg.is_none() && !args.quiet {
+    let encoded = if coding.lossless_jpeg {
+        if args.lossless_jpeg.is_none() && routine {
             eprintln!(
                 "Note: Implicit-default for JPEG is lossless-transcoding. \
-                 To silence this message, set --lossless_jpeg=(1|0)."
+                     To silence this message, set --lossless_jpeg=(1|0)."
             );
         }
-        if !args.quiet {
+        if routine {
             eprintln!(
                 "Encoding [JPEG, lossless transcode, effort: {}]",
                 args.effort()
             );
         }
-        let tcfg = jpeg_config(args);
-        let jxl_bytes = encode_jpeg_lossless_with_config(&file_bytes, &tcfg)
-            .context("JPEG transcode failed")?;
-        write_output(&out_target, &jxl_bytes)?;
-        if !args.quiet {
-            print_compressed(&jxl_bytes, 0, start.elapsed(), Some(args.thread_count()));
+        let config = jpeg_config(args);
+        Encoded::measure(None, config.num_threads, || {
+            encode_jpeg_lossless_with_config(&file_bytes, &config).context("JPEG transcode failed")
+        })?
+    } else {
+        encode_pixels(args, &coding, file_bytes, routine)?
+    };
+    write_output(&out_target, &encoded.bytes, args.no_clobber)?;
+    let elapsed = start.elapsed();
+    if args.json || args.stats {
+        let report = encoded.report(args, &out_target, &coding, input_bytes, elapsed);
+        if args.json {
+            report.json()?;
+        } else {
+            report.stats()?;
         }
-        return Ok(());
+    } else if routine {
+        let threads = (!args.fast_lossless).then(|| args.thread_count());
+        print_compressed(&encoded.bytes, encoded.pixels(), elapsed, threads);
     }
+    Ok(())
+}
 
+fn encode_pixels(
+    args: &Args,
+    coding: &Coding,
+    file_bytes: Vec<u8>,
+    routine: bool,
+) -> Result<Encoded> {
     let img = load_image(
         &file_bytes,
         &format!("Getting pixel data failed: {}", input_display(args)),
     )?;
-    let pixels = (img.width() as usize) * (img.height() as usize);
 
     if args.verbose > 0 {
-        eprintln!(
+        writeln!(
+            std::io::stderr(),
             "Read {}x{} image, {} bytes",
             img.width(),
             img.height(),
             file_bytes.len()
-        );
+        )?;
     }
     drop(file_bytes);
 
-    // Alpha stripping per cjxl --strip_alpha semantics.
-    let strip = match args.strip_alpha {
-        0 => false,
-        1 => img.has_alpha(),
-        2 => img.has_alpha() && alpha_is_opaque(&img),
-        // -1: strip if empty for lossy, keep for lossless
-        _ => img.has_alpha() && !coding.lossless && alpha_is_opaque(&img),
-    };
+    let img = prepare_pixels(img, args.strip_alpha, coding.lossless);
 
-    let jxl_bytes = if args.fast_lossless {
-        if !args.quiet {
+    if args.fast_lossless {
+        if routine {
             eprintln!("Encoding [Modular, lossless, fast-lossless]");
         }
         let meta = fl_meta(args)?;
-        encode_fast_lossless_dynamic(&img, strip, &meta)
-            .with_context(|| format!("Fast-lossless encode failed: {}", input_display(args)))?
+        Encoded::measure(Some(&img), meta.num_threads, || {
+            encode_fast_lossless_dynamic(&img, &meta)
+        })
+        .with_context(|| format!("Fast-lossless encode failed: {}", input_display(args)))
     } else {
         let mode = match (coding.lossless, args.modular()) {
             (true, _) => "Modular",
             (false, ModularArg::Modular) => "Modular",
             _ => "VarDCT",
         };
-        if !args.quiet {
+        if routine {
             let dist = if coding.lossless {
                 "lossless".to_string()
             } else {
@@ -454,26 +503,17 @@ fn run(args: &Args) -> Result<()> {
             && !args.lossless
             && !args.quiet
         {
-            eprintln!(
+            writeln!(
+                std::io::stderr(),
                 "WARNING: splines, dots and lossy modular arms take effect at effort 9 or 10."
-            );
+            )?;
         }
-        let config = encode_config(args, &coding)?;
-        encode_image_dynamic(&img, &config, strip)
-            .with_context(|| format!("EncodeImageJXL() failed: {}", input_display(args)))?
-    };
-
-    write_output(&out_target, &jxl_bytes)?;
-
-    if !args.quiet {
-        let threads = if args.fast_lossless {
-            None
-        } else {
-            Some(args.thread_count())
-        };
-        print_compressed(&jxl_bytes, pixels, start.elapsed(), threads);
+        let config = encode_config(args, coding)?;
+        Encoded::measure(Some(&img), config.num_threads, || {
+            encode_image_dynamic(&img, &config)
+        })
+        .with_context(|| format!("EncodeImageJXL() failed: {}", input_display(args)))
     }
-    Ok(())
 }
 
 fn jpeg_config(args: &Args) -> JpegTranscodeConfig {
@@ -520,15 +560,11 @@ fn encode_config(args: &Args, coding: &Coding) -> Result<EncodeConfig> {
     }
 
     // EXIF / XMP metadata embedding (forces container form).
-    if let Some(path) = &args.exif {
-        let exif_bytes = std::fs::read(path)
-            .with_context(|| format!("Failed to read EXIF file: {}", path.display()))?;
-        config = config.with_exif(exif_bytes);
+    if let Some(exif) = read_sidecar(args.exif.as_deref(), "EXIF")? {
+        config = config.with_exif(exif);
     }
-    if let Some(path) = &args.xmp {
-        let xmp_bytes = std::fs::read(path)
-            .with_context(|| format!("Failed to read XMP file: {}", path.display()))?;
-        config = config.with_xmp(xmp_bytes);
+    if let Some(xmp) = read_sidecar(args.xmp.as_deref(), "XMP")? {
+        config = config.with_xmp(xmp);
     }
 
     // HDR gain map attachment (forces container form).
@@ -549,8 +585,6 @@ fn build_gain_map(args: &Args, gm_path: &PathBuf) -> Result<GainMap> {
         &format!("Failed to load gain map image: {}", gm_path.display()),
     )?;
     drop(gm_bytes);
-
-    let (width, height) = (gm_img.width() as usize, gm_img.height() as usize);
 
     // Build ISO 21496-1 metadata from the float parameters.
     let floats = GainMapFloats {
@@ -579,48 +613,7 @@ fn build_gain_map(args: &Args, gm_path: &PathBuf) -> Result<GainMap> {
                 .unwrap_or_default()
         })?;
 
-    // Dispatch on the gain map's pixel format.
-    let gain_map = match &gm_img {
-        DynamicImage::ImageRgb8(buf) => GainMap::rgb8(buf.as_raw().to_vec(), width, height, iso),
-        DynamicImage::ImageRgba8(buf) => {
-            let rgb = drop_alpha(buf.as_raw());
-            GainMap::rgb8(rgb, width, height, iso)
-        }
-        DynamicImage::ImageLuma8(buf) => GainMap::gray8(buf.as_raw().to_vec(), width, height, iso),
-        DynamicImage::ImageLumaA8(buf) => {
-            let luma: Vec<u8> = buf
-                .as_raw()
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|p| p[0])
-                .collect();
-            GainMap::gray8(luma, width, height, iso)
-        }
-        DynamicImage::ImageRgb16(buf) => {
-            GainMap::rgb16(buf.as_raw().to_vec(), 16, width, height, iso)
-        }
-        DynamicImage::ImageRgba16(buf) => {
-            let rgb = drop_alpha(buf.as_raw());
-            GainMap::rgb16(rgb, 16, width, height, iso)
-        }
-        DynamicImage::ImageLuma16(buf) => {
-            GainMap::gray16(buf.as_raw().to_vec(), 16, width, height, iso)
-        }
-        DynamicImage::ImageLumaA16(buf) => {
-            let luma: Vec<u16> = buf
-                .as_raw()
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|p| p[0])
-                .collect();
-            GainMap::gray16(luma, 16, width, height, iso)
-        }
-        other => bail!("unsupported gain map pixel format: {:?}", other.color()),
-    };
-
-    let mut gm = gain_map;
+    let mut gm = gain_map_from_image(gm_img, iso)?;
     if let Some(enc) = alternate_color_encoding {
         gm = gm.with_alternate_color_encoding(enc);
     }
@@ -634,12 +627,23 @@ fn build_gain_map(args: &Args, gm_path: &PathBuf) -> Result<GainMap> {
     Ok(gm)
 }
 
+fn gain_map_from_image(img: DynamicImage, iso: IsoGainMap) -> Result<GainMap> {
+    let (width, height) = (img.width() as usize, img.height() as usize);
+    if matches!(img, DynamicImage::ImageRgba32F(_)) {
+        bail!("unsupported gain map pixel format: {:?}", img.color());
+    }
+    // Map alpha is always discarded, independently of the primary image.
+    Ok(match remove_alpha(img) {
+        DynamicImage::ImageRgb8(buf) => GainMap::rgb8(buf.into_raw(), width, height, iso),
+        DynamicImage::ImageLuma8(buf) => GainMap::gray8(buf.into_raw(), width, height, iso),
+        DynamicImage::ImageRgb16(buf) => GainMap::rgb16(buf.into_raw(), 16, width, height, iso),
+        DynamicImage::ImageLuma16(buf) => GainMap::gray16(buf.into_raw(), 16, width, height, iso),
+        other => bail!("unsupported gain map pixel format: {:?}", other.color()),
+    })
+}
+
 /// Standard encoder path (VarDCT lossy / modular lossless) for all pixel formats.
-fn encode_image_dynamic(
-    img: &DynamicImage,
-    config: &EncodeConfig,
-    strip_alpha: bool,
-) -> Result<Vec<u8>> {
+fn encode_image_dynamic(img: &DynamicImage, config: &EncodeConfig) -> Result<Vec<u8>> {
     let width = img.width() as usize;
     let height = img.height() as usize;
 
@@ -648,55 +652,23 @@ fn encode_image_dynamic(
             jixel::encode_image_gray(buf.as_raw(), width, height, config)?
         }
         DynamicImage::ImageLumaA8(buf) => {
-            if strip_alpha {
-                let luma: Vec<u8> = buf
-                    .as_raw()
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|p| p[0])
-                    .collect();
-                jixel::encode_image_gray(&luma, width, height, config)?
-            } else {
-                jixel::encode_image_gray_alpha(buf.as_raw(), width, height, config)?
-            }
+            jixel::encode_image_gray_alpha(buf.as_raw(), width, height, config)?
         }
         DynamicImage::ImageRgb8(buf) => jixel::encode_image(buf.as_raw(), width, height, config)?,
         DynamicImage::ImageRgba8(buf) => {
-            if strip_alpha {
-                let rgb = drop_alpha(buf.as_raw());
-                jixel::encode_image(&rgb, width, height, config)?
-            } else {
-                jixel::encode_image_with_alpha(buf.as_raw(), width, height, config)?
-            }
+            jixel::encode_image_with_alpha(buf.as_raw(), width, height, config)?
         }
         DynamicImage::ImageLuma16(buf) => {
             jixel::encode_image_gray_16bit(buf.as_raw(), width, height, config)?
         }
         DynamicImage::ImageLumaA16(buf) => {
-            if strip_alpha {
-                let luma: Vec<u16> = buf
-                    .as_raw()
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|p| p[0])
-                    .collect();
-                jixel::encode_image_gray_16bit(&luma, width, height, config)?
-            } else {
-                jixel::encode_image_gray_alpha_16bit(buf.as_raw(), width, height, config)?
-            }
+            jixel::encode_image_gray_alpha_16bit(buf.as_raw(), width, height, config)?
         }
         DynamicImage::ImageRgb16(buf) => {
             jixel::encode_image_16bit(buf.as_raw(), width, height, config)?
         }
         DynamicImage::ImageRgba16(buf) => {
-            if strip_alpha {
-                let rgb = drop_alpha(buf.as_raw());
-                jixel::encode_image_16bit(&rgb, width, height, config)?
-            } else {
-                jixel::encode_image_with_alpha_16bit(buf.as_raw(), width, height, config)?
-            }
+            jixel::encode_image_with_alpha_16bit(buf.as_raw(), width, height, config)?
         }
         // jixel encodes f32 losslessly (finite, non-negative samples only) via
         // encode_f32_lossless_rgba; the guard lives in the library.
@@ -704,12 +676,7 @@ fn encode_image_dynamic(
             jixel::encode_image_f32(buf.as_raw(), width, height, config)?
         }
         DynamicImage::ImageRgba32F(buf) => {
-            if strip_alpha {
-                let rgb = drop_alpha(buf.as_raw());
-                jixel::encode_image_f32(&rgb, width, height, config)?
-            } else {
-                jixel::encode_image_with_alpha_f32(buf.as_raw(), width, height, config)?
-            }
+            jixel::encode_image_with_alpha_f32(buf.as_raw(), width, height, config)?
         }
         // DynamicImage is #[non_exhaustive]; refuse to silently re-quantize
         // any pixel format the encoder cannot handle natively.
@@ -719,162 +686,38 @@ fn encode_image_dynamic(
 }
 
 /// Fast-lossless path. Only integer formats are supported by this encoder.
-fn encode_fast_lossless_dynamic(
-    img: &DynamicImage,
-    strip_alpha: bool,
-    meta: &FlMeta,
-) -> Result<Vec<u8>> {
+fn encode_fast_lossless_dynamic(img: &DynamicImage, meta: &FlMeta) -> Result<Vec<u8>> {
     let width = img.width() as usize;
     let height = img.height() as usize;
 
-    let bytes = match img {
-        DynamicImage::ImageLuma8(buf) => jixel::encode_fast_lossless(
-            buf.as_raw(),
-            width,
-            height,
-            jixel::ColorSpace::Gray,
-            false,
-            meta,
-        )?,
-        DynamicImage::ImageLumaA8(buf) => {
-            if strip_alpha {
-                let luma: Vec<u8> = buf
-                    .as_raw()
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|p| p[0])
-                    .collect();
-                jixel::encode_fast_lossless(
-                    &luma,
-                    width,
-                    height,
-                    jixel::ColorSpace::Gray,
-                    false,
-                    meta,
-                )?
-            } else {
-                jixel::encode_fast_lossless(
-                    buf.as_raw(),
-                    width,
-                    height,
-                    jixel::ColorSpace::Gray,
-                    true,
-                    meta,
-                )?
-            }
-        }
-        DynamicImage::ImageRgb8(buf) => jixel::encode_fast_lossless(
-            buf.as_raw(),
-            width,
-            height,
-            jixel::ColorSpace::Rgb,
-            false,
-            meta,
-        )?,
-        DynamicImage::ImageRgba8(buf) => {
-            if strip_alpha {
-                let rgb = drop_alpha(buf.as_raw());
-                jixel::encode_fast_lossless(
-                    &rgb,
-                    width,
-                    height,
-                    jixel::ColorSpace::Rgb,
-                    false,
-                    meta,
-                )?
-            } else {
-                jixel::encode_fast_lossless(
-                    buf.as_raw(),
-                    width,
-                    height,
-                    jixel::ColorSpace::Rgb,
-                    true,
-                    meta,
-                )?
-            }
-        }
-        DynamicImage::ImageLuma16(buf) => jixel::encode_fast_lossless_u16(
-            buf.as_raw(),
-            width,
-            height,
-            jixel::ColorSpace::Gray,
-            false,
-            16,
-            meta,
-        )?,
-        DynamicImage::ImageLumaA16(buf) => {
-            if strip_alpha {
-                let luma: Vec<u16> = buf
-                    .as_raw()
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|p| p[0])
-                    .collect();
-                jixel::encode_fast_lossless_u16(
-                    &luma,
-                    width,
-                    height,
-                    jixel::ColorSpace::Gray,
-                    false,
-                    16,
-                    meta,
-                )?
-            } else {
-                jixel::encode_fast_lossless_u16(
-                    buf.as_raw(),
-                    width,
-                    height,
-                    jixel::ColorSpace::Gray,
-                    true,
-                    16,
-                    meta,
-                )?
-            }
-        }
-        DynamicImage::ImageRgb16(buf) => jixel::encode_fast_lossless_u16(
-            buf.as_raw(),
-            width,
-            height,
-            jixel::ColorSpace::Rgb,
-            false,
-            16,
-            meta,
-        )?,
-        DynamicImage::ImageRgba16(buf) => {
-            if strip_alpha {
-                let rgb = drop_alpha(buf.as_raw());
-                jixel::encode_fast_lossless_u16(
-                    &rgb,
-                    width,
-                    height,
-                    jixel::ColorSpace::Rgb,
-                    false,
-                    16,
-                    meta,
-                )?
-            } else {
-                jixel::encode_fast_lossless_u16(
-                    buf.as_raw(),
-                    width,
-                    height,
-                    jixel::ColorSpace::Rgb,
-                    true,
-                    16,
-                    meta,
-                )?
-            }
-        }
-        DynamicImage::ImageRgb32F(_) | DynamicImage::ImageRgba32F(_) => {
-            bail!("fast_lossless does not support float images; use --lossless (-d 0)");
+    let color = if img.color().has_color() {
+        jixel::ColorSpace::Rgb
+    } else {
+        jixel::ColorSpace::Gray
+    };
+    let alpha = img.has_alpha();
+    let encode8 =
+        |data: &[u8]| jixel::encode_fast_lossless(data, width, height, color, alpha, meta);
+    let encode16 =
+        |data: &[u16]| jixel::encode_fast_lossless_u16(data, width, height, color, alpha, 16, meta);
+    use DynamicImage::*;
+    Ok(match img {
+        ImageLuma8(buf) => encode8(buf.as_raw())?,
+        ImageLumaA8(buf) => encode8(buf.as_raw())?,
+        ImageRgb8(buf) => encode8(buf.as_raw())?,
+        ImageRgba8(buf) => encode8(buf.as_raw())?,
+        ImageLuma16(buf) => encode16(buf.as_raw())?,
+        ImageLumaA16(buf) => encode16(buf.as_raw())?,
+        ImageRgb16(buf) => encode16(buf.as_raw())?,
+        ImageRgba16(buf) => encode16(buf.as_raw())?,
+        ImageRgb32F(_) | ImageRgba32F(_) => {
+            bail!("--fast-lossless does not support float images. Use --lossless (-d 0).");
         }
         other => bail!(
-            "fast_lossless: unsupported pixel format: {:?}",
+            "--fast-lossless: unsupported pixel format: {:?}",
             other.color()
         ),
-    };
-    Ok(bytes)
+    })
 }
 
 /// True when every alpha sample is at full opacity.
@@ -891,14 +734,43 @@ fn alpha_is_opaque(img: &DynamicImage) -> bool {
     }
 }
 
-/// Drop the 4th channel from interleaved RGBA samples (u8/u16/f32).
-fn drop_alpha<T: Copy>(input: &[T]) -> Vec<T> {
-    input
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .flat_map(|c| [c[0], c[1], c[2]])
-        .collect()
+fn prepare_pixels(img: DynamicImage, mode: i8, lossless: bool) -> DynamicImage {
+    let strip = match mode {
+        1 => true,
+        2 => alpha_is_opaque(&img),
+        -1 => !lossless && alpha_is_opaque(&img),
+        _ => false,
+    };
+    if strip { remove_alpha(img) } else { img }
+}
+
+fn remove_alpha(img: DynamicImage) -> DynamicImage {
+    use DynamicImage::*;
+    let (w, h) = (img.width(), img.height());
+    match img {
+        ImageRgba8(b) => ImageRgb8(drop_alpha(w, h, b.into_raw())),
+        ImageRgba16(b) => ImageRgb16(drop_alpha(w, h, b.into_raw())),
+        ImageRgba32F(b) => ImageRgb32F(drop_alpha(w, h, b.into_raw())),
+        ImageLumaA8(b) => ImageLuma8(drop_alpha(w, h, b.into_raw())),
+        ImageLumaA16(b) => ImageLuma16(drop_alpha(w, h, b.into_raw())),
+        other => other,
+    }
+}
+
+/// Each copy leaves the next pixel intact. Keep the allocation after truncation.
+fn drop_alpha<P: image::Pixel>(
+    w: u32,
+    h: u32,
+    mut data: Vec<P::Subpixel>,
+) -> image::ImageBuffer<P, Vec<P::Subpixel>> {
+    let channels = P::CHANNEL_COUNT as usize;
+    let pixels = w as usize * h as usize;
+    for i in 1..pixels {
+        let src = i * (channels + 1);
+        data.copy_within(src..src + channels, i * channels);
+    }
+    data.truncate(pixels * channels);
+    image::ImageBuffer::from_raw(w, h, data).expect("compaction preserves pixel count")
 }
 
 /// cjxl-style summary line. `pixels == 0` skips the bpp/speed stats (transcode);
@@ -927,6 +799,13 @@ fn print_compressed(
     }
 }
 
+fn read_sidecar(path: Option<&Path>, name: &str) -> Result<Option<Vec<u8>>> {
+    path.map(|p| {
+        std::fs::read(p).with_context(|| format!("Failed to read {name} file: {}", p.display()))
+    })
+    .transpose()
+}
+
 fn fl_meta(args: &Args) -> Result<FlMeta> {
     let mut meta = args
         .color_space()
@@ -941,6 +820,8 @@ fn fl_meta(args: &Args) -> Result<FlMeta> {
     if let Some(v) = args.orientation {
         meta.orientation = Orientation::from_exif(v).context("Invalid orientation value")?;
     }
+    meta.exif = read_sidecar(args.exif.as_deref(), "EXIF")?;
+    meta.xmp = read_sidecar(args.xmp.as_deref(), "XMP")?;
     Ok(meta)
 }
 
@@ -1107,7 +988,7 @@ mod tests {
     fn write_output_to_file_round_trips() {
         let path = test_dir().join("out.jxl");
         let _ = std::fs::remove_file(&path);
-        write_output(&OutputTarget::File(path.clone()), b"fake-jxl-bytes").unwrap();
+        write_output(&OutputTarget::File(path.clone()), b"fake-jxl-bytes", false).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"fake-jxl-bytes");
         std::fs::remove_file(&path).unwrap();
     }
@@ -1115,7 +996,7 @@ mod tests {
     #[test]
     fn write_output_to_missing_directory_errors() {
         let target = OutputTarget::File(PathBuf::from("/nonexistent-dir-xyz/out.jxl"));
-        assert!(write_output(&target, b"x").is_err());
+        assert!(write_output(&target, b"x", false).is_err());
     }
 
     #[test]
@@ -1135,5 +1016,132 @@ mod tests {
         let img = load_image(bytes, "test-images/rgb.jxl").expect("JXL fixture decodes");
         assert!(img.width() > 0 && img.height() > 0);
         assert!(img.color().has_color());
+    }
+
+    #[test]
+    fn prepare_pixels_reuses_storage_without_changing_sample_depth() {
+        use DynamicImage::*;
+        use image::{ImageBuffer, LumaA, Rgba};
+        for w in [1, 5] {
+            for opaque in [true, false] {
+                let base = ImageRgba16(ImageBuffer::from_fn(w, 1, |x, _| {
+                    Rgba([
+                        1 + x as u16 * 7919,
+                        127,
+                        65534,
+                        if opaque || x + 1 < w { 65535 } else { 12345 },
+                    ])
+                }));
+                let gray = ImageLumaA16(ImageBuffer::from_fn(w, 1, |x, _| {
+                    LumaA([x as u16 * 15971, if opaque { 65535 } else { 54321 }])
+                }));
+                let mut float = base.to_rgba32f();
+                if opaque {
+                    float.get_pixel_mut(0, 0)[3] = 1.25;
+                }
+                for image in [
+                    ImageRgba8(base.to_rgba8()),
+                    ImageRgba32F(float),
+                    base,
+                    ImageLumaA8(gray.to_luma_alpha8()),
+                    gray,
+                ] {
+                    let expected = match &image {
+                        ImageRgba8(_) => ImageRgb8(image.to_rgb8()),
+                        ImageRgba16(_) => ImageRgb16(image.to_rgb16()),
+                        ImageRgba32F(_) => ImageRgb32F(image.to_rgb32f()),
+                        ImageLumaA8(_) => ImageLuma8(image.to_luma8()),
+                        ImageLumaA16(_) => ImageLuma16(image.to_luma16()),
+                        _ => unreachable!(),
+                    };
+                    for (mode, lossless, strip) in [
+                        (0, false, false),
+                        (1, true, true),
+                        (2, true, opaque),
+                        (-1, true, false),
+                        (-1, false, opaque),
+                    ] {
+                        let owned = image.clone();
+                        let storage = owned.as_bytes().as_ptr();
+                        let result = prepare_pixels(owned, mode, lossless);
+                        assert_eq!(&result, if strip { &expected } else { &image });
+                        assert_eq!(result.as_bytes().as_ptr(), storage);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rgb_gain_map_takes_ownership_of_decoded_samples() {
+        let img = image::open("test-images/rgb.png").unwrap();
+        let storage = img.as_bytes().as_ptr();
+        let metadata = IsoGainMap::from_floats(&GainMapFloats::default()).unwrap();
+        let map = gain_map_from_image(img, metadata).unwrap();
+        let jixel::GainMapPixels::Rgb8(samples) = map.pixels else {
+            panic!("expected RGB8")
+        };
+        assert_eq!(samples.as_ptr(), storage);
+    }
+
+    #[test]
+    fn no_clobber_keeps_a_competing_writer_and_removes_staging_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.jxl");
+        let target = OutputTarget::File(path.clone());
+        check_output(Path::new("-"), &target, true).unwrap();
+        std::fs::write(&path, b"winner").unwrap();
+        let err = write_output(&target, b"late", true).unwrap_err();
+        assert!(err.to_string().contains("already exists"), "{err}");
+        assert_eq!(std::fs::read(path).unwrap(), b"winner");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn separator_aliases_are_unambiguous_and_keep_signed_bounds() {
+        use clap::CommandFactory;
+        Args::command().debug_assert();
+        for (canonical, alias, value) in [
+            ("--num_threads", "--num-threads", "-1"),
+            ("--strip_alpha", "--strip-alpha", "-1"),
+            ("--gain_map_min", "--gain-map-min", "-1.5"),
+        ] {
+            for name in [canonical, alias] {
+                let joined = format!("{name}={value}");
+                for form in [&[joined.as_str()][..], &[name, value]] {
+                    let args = Args::try_parse_from(
+                        ["jixel-cli", "in.png"]
+                            .into_iter()
+                            .chain(form.iter().copied()),
+                    )
+                    .unwrap();
+                    match canonical {
+                        "--num_threads" => assert_eq!(args.num_threads, Some(-1)),
+                        "--strip_alpha" => assert_eq!(args.strip_alpha, -1),
+                        _ => assert_eq!(args.gain_map_min, Some(-1.5)),
+                    }
+                }
+                assert!(Args::try_parse_from(["jixel-cli", "in.png", name, "-70"]).is_err());
+            }
+            let error =
+                Args::try_parse_from(["jixel-cli", "in.png", canonical, value, alias, value])
+                    .unwrap_err();
+            assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
+        for arg in Args::command().get_arguments() {
+            if let Some(name) = arg.get_long().filter(|s| s.contains(['-', '_'])) {
+                let alias = if name.contains('-') {
+                    name.replace('-', "_")
+                } else {
+                    name.replace('_', "-")
+                };
+                assert!(
+                    arg.get_all_aliases()
+                        .unwrap_or_default()
+                        .contains(&alias.as_str()),
+                    "{name}"
+                );
+            }
+        }
     }
 }

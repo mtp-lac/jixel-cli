@@ -25,6 +25,8 @@ jixel-cli.exe photo.jpg out.jxl -j 0 -d 1.5    # recompress JPEG pixels lossily
 jixel-cli.exe big.png out.jxl -e 9 --splines   # maximum density + splines
 jixel-cli.exe art.png out.jxl -m 1             # lossy modular arm
 jixel-cli.exe photo.png out.jxl --fast-lossless --num_threads 4
+jixel-cli.exe photo.png new.jxl --no-clobber
+jixel-cli.exe photo.png out.jxl --fast-lossless --exif camera.tif --xmp edits.xmp
 jixel-cli.exe icon.png out.jxl --strip_alpha 2 --num_threads 4
 jixel-cli.exe hdr.jpg out.jxl -j 0 -d 1 -e 9 --arbiter cvvdp
 jixel-cli.exe base.png out.jxl --gain-map gain.png --gain_map_min -1
@@ -41,6 +43,11 @@ existing outputs after writing and closing a temporary file in the destination
 directory. Other hard links keep their old contents. An output symlink is
 replaced at the link itself. Windows can block replacement if another program
 has the file open without delete sharing. In that case the old output remains.
+
+Use `--no-clobber` to require a new file, including when the name is derived
+or the input comes from stdin. It rejects existing entries (even dangling
+links) before reading input and checks again at commit so a competing writer
+keeps its file. It cannot be used with stdout.
 
 JPEG input defaults to lossless transcoding (`-j 1`), with reconstruction
 data enabled. Use `-j 0` to supply `--icc-profile`, `--orientation`,
@@ -75,7 +82,49 @@ On Windows, piped stdin/stdout are binary-safe: Rust reads/writes them via
 the Win32 `ReadFile`/`WriteFile` APIs, not the C runtime stdio, so there is
 no text-mode CRLF translation to disable.
 
+## Reports
+
+```powershell
+# Detailed statistics on stderr, JXL bytes on stdout
+cmd /c "jixel-cli.exe photo.png - --stats > photo.jxl"
+# One JSON object on stdout after the file has been saved
+jixel-cli.exe photo.png photo.jxl --json | ConvertFrom-Json
+```
+
+`--stats` replaces the usual summary and works with `-v`. `--json` requires
+file output and suppresses routine messages. Errors and actionable warnings
+go to stderr. Choose only one of `--stats`, `--json` and `--quiet`. JSON also
+conflicts with `-v`. Invalid combinations fail before reading stdin.
+Failures exit 1 without a success report. If writing the report itself fails,
+the completed output remains in place.
+
+An example of the single UTF-8 line in schema version 1 follows.
+
+```json
+{"schema_version":1,"input":"photo.png","output":"photo.jxl","mode":"vardct","input_bytes":8192,"output_bytes":2048,"savings_percent":75.0,"width":128,"height":128,"bit_depth":8,"distance":1.0,"effort":7,"thread_limit":4,"elapsed_ms":16.0,"encode_ms":12.0,"bpp":1.0,"mp_per_s":1.024}
+```
+
+- `mode` describes the configured path (`vardct`, `modular`, `auto`,
+  `lossless`, `fast-lossless` or `jpeg-transcode`). Auto does not identify
+  the winning encoder. `thread_limit` is the configured worker limit.
+- `input` is `-` for stdin. `input_bytes` counts only the primary image.
+  Savings are 100 × (1 − output bytes / input bytes) and can be negative.
+  `bpp` includes container overhead. Dimensions and sample depth describe
+  the decoded input before display orientation.
+- `elapsed_ms` runs from output resolution through file commit or stdout
+  flush, including input reads, decoding and preparation. `mp_per_s` uses
+  that total. `encode_ms` covers the encoder call, excluding preparation,
+  I/O and reporting.
+- Unavailable values and ratios with zero denominators are `null`.
+  JPEG transcoding skips pixel decoding, so dimensions, depth, distance,
+  bpp and throughput are null. Fast lossless has no effort value.
+
 ## Options
+
+Use `-h` for grouped options and `--help` for details. Multiword option
+names accept either hyphens or underscores, for example `--num-threads`
+and `--num_threads`. Supply each option once regardless of spelling, except for repeatable `-v` (`--verbose`).
+Option values keep their existing spellings.
 
 ### cjxl-compatible flags
 
@@ -145,10 +194,16 @@ distance, with `--fast-lossless`, and on the lossless-JPEG-transcode path. Like
 consult the metric.
 
 `--fast-lossless` encodes 8-bit and 16-bit integer images. It supports
-`--strip_alpha`, `--color-space`, `--icc-profile`, `--orientation` and
-`--num_threads`. Small images may use fewer workers than requested. Distance,
-quality, effort, lossy tuning, EXIF, XMP and gain maps are unavailable in
-this mode.
+`--strip_alpha`, `--color-space`, `--icc-profile`, `--orientation`,
+`--num_threads`, `--exif` and `--xmp`. Small images may use fewer workers
+than requested. Distance, quality, effort, lossy tuning and gain maps are
+unavailable in this mode.
+
+Both pixel encoders accept `--exif camera.tif` (raw TIFF starting at its
+byte-order marker) and `--xmp edits.xmp` (the original XMP packet). Omit
+JXL box headers, the EXIF offset and any JPEG APP1 prefix. Either sidecar
+requests a JXL container. The CLI embeds the supplied bytes without extracting
+or rewriting metadata. For JPEG pixels, add `-j 0`.
 
 Both `--num_threads -1` and `--num_threads=-1` select machine parallelism.
 The same two forms work for `--strip_alpha` and `--gain_map_min`.
@@ -157,6 +212,7 @@ The same two forms work for `--strip_alpha` and `--gain_map_min`.
 
 | Topic | Document |
 |-------|----------|
+| Reproducible Windows benchmarks | [benchmarks/README.md](benchmarks/README.md) |
 | Effort / speed tiers, per-mode meaning, feature gating | [docs/effort.md](<docs/effort.md>) |
 | Default settings (CLI and jixel library) | [docs/default-settings.md](<docs/default-settings.md>) |
 | Release notes (jixel 0.4.1–0.5.7) | [docs/release-notes.md](<docs/release-notes.md>) |

@@ -447,3 +447,469 @@ fn broken_stdout_reports_a_write_error() {
     let err = rejected(child.wait_with_output().unwrap());
     assert!(err.contains("stdout"), "{err}");
 }
+
+#[test]
+fn alpha_modes_preserve_the_expected_channels() {
+    let dir = Path::new("test-images");
+    for (file, opaque) in [("rgba_opaque.png", true), ("rgba.png", false)] {
+        let original = image::open(dir.join(file)).unwrap();
+        let rgb = image::DynamicImage::ImageRgb8(original.to_rgb8());
+        for flags in [&[][..], &["--lossless"], &["--fast-lossless"]] {
+            let lossy = flags.is_empty();
+            for (value, strip) in [
+                ("-1", opaque && lossy),
+                ("0", false),
+                ("1", true),
+                ("2", opaque),
+            ] {
+                let out = encode_stdout(dir, &[file, "-", "--strip_alpha", value], flags);
+                let decoded = decode(&out);
+                assert_eq!(decoded.has_alpha(), !strip, "{file} {flags:?} {value}");
+                if !lossy {
+                    assert_eq!(&decoded, if strip { &rgb } else { &original });
+                }
+            }
+        }
+    }
+    let error = rejected(
+        cli(dir)
+            .args(["rgbaf.exr", "-", "--fast-lossless", "--strip_alpha=1"])
+            .output()
+            .unwrap(),
+    );
+    assert!(error.contains("float"), "{error}");
+}
+
+#[test]
+fn gain_maps_ignore_alpha_at_native_depth() {
+    use image::DynamicImage::*;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::copy("test-images/rgb.png", root.join("base.png")).unwrap();
+    let rgba = image::open("test-images/rgba16.png").unwrap();
+    let la = image::open("test-images/graya16.png").unwrap();
+    for (with, without) in [
+        (ImageRgba8(rgba.to_rgba8()), ImageRgb8(rgba.to_rgb8())),
+        (ImageLumaA8(la.to_luma_alpha8()), ImageLuma8(la.to_luma8())),
+        (ImageRgba16(rgba.to_rgba16()), ImageRgb16(rgba.to_rgb16())),
+        (
+            ImageLumaA16(la.to_luma_alpha16()),
+            ImageLuma16(la.to_luma16()),
+        ),
+    ] {
+        let encode = |map: image::DynamicImage| {
+            map.save(root.join("map.png")).unwrap();
+            assert_eq!(
+                image::open(root.join("map.png")).unwrap().color(),
+                map.color()
+            );
+            encode_stdout(
+                root,
+                &["base.png", "-", "--strip_alpha=0", "-d0"],
+                &["--gain-map", "map.png", "--gain-map-lossless"],
+            )
+        };
+        let reference = encode(without);
+        assert!(reference.windows(4).any(|w| w == b"jhgm"));
+        assert!(encode(with) == reference);
+    }
+}
+
+#[test]
+fn no_clobber_protects_existing_destinations_before_reading_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::copy("test-images/rgb.png", root.join("photo.png")).unwrap();
+    fs::hard_link(root.join("photo.png"), root.join("alias.jxl")).unwrap();
+    let output = root.join("photo.jxl");
+    fs::write(&output, b"old").unwrap();
+    for args in [
+        &["photo.png"][..],
+        &["photo.png", "photo.jxl"],
+        &["-", "photo.jxl"],
+        &["missing.png", "photo.jxl"],
+    ] {
+        let err = rejected(cli(root).args(args).arg("--no-clobber").output().unwrap());
+        assert!(
+            err.contains("already exists") && err.contains("photo.jxl"),
+            "{err}"
+        );
+        assert_eq!(fs::read(&output).unwrap(), b"old");
+    }
+    for (input, target, message) in [
+        ("photo.png", "alias.jxl", "same file"),
+        ("-", "-", "stdout"),
+        ("photo.png", "absent/out.jxl", "absent"),
+    ] {
+        let err = rejected(
+            cli(root)
+                .args([input, target, "--no-clobber"])
+                .output()
+                .unwrap(),
+        );
+        assert!(err.contains(message), "{err}");
+    }
+    fs::remove_file(&output).unwrap();
+    success(
+        cli(root)
+            .args(["photo.png", "--no-clobber"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(decode(&fs::read(&output).unwrap()).width(), 128);
+    assert_eq!(fs::read_dir(root).unwrap().count(), 3);
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn no_clobber_rejects_dangling_links() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let link = root.join("link.jxl");
+    #[cfg(windows)]
+    if let Err(e) = std::os::windows::fs::symlink_file("missing", &link) {
+        if e.raw_os_error() == Some(1314) {
+            return;
+        } // No symlink privilege
+        panic!("{e}");
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("missing", &link).unwrap();
+    let err = rejected(
+        cli(root)
+            .args(["-", "link.jxl", "--no-clobber"])
+            .output()
+            .unwrap(),
+    );
+    assert!(err.contains("already exists"), "{err}");
+    assert!(link.is_symlink());
+}
+
+#[test]
+fn json_reports_completed_encodes_and_primary_input_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for (file, flags, mode, depth) in [
+        ("rgb.png", &[][..], "vardct", 8),
+        ("rgb.png", &["-m", "2", "-e", "9"], "auto", 8),
+        ("rgb.png", &["-m1", "-e9"], "modular", 8),
+        ("rgba16.png", &["-d0"], "lossless", 16),
+        ("rgbaf.exr", &["-d0"], "lossless", 32),
+        ("rgb16.png", &["--fast-lossless"], "fast-lossless", 16),
+        ("rgb.jpg", &[], "jpeg-transcode", 0),
+    ] {
+        let source = Path::new("test-images").join(file);
+        let input = if depth == 0 { "-" } else { "café 图片.png" };
+        if input != "-" {
+            fs::copy(&source, root.join(input)).unwrap();
+        }
+        let output = "résultat 色.jxl";
+        let result = success(
+            cli(root)
+                .args([input, output, "--json", "--num_threads=3"])
+                .args(flags)
+                .stdin(fs::File::open(&source).unwrap())
+                .output()
+                .unwrap(),
+        );
+        assert!(result.stderr.is_empty(), "{result:?}");
+        assert!(result.stdout.ends_with(b"\n"));
+        assert_eq!(result.stdout.iter().filter(|&&c| c == b'\n').count(), 1);
+        let r: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(r.as_object().unwrap().len(), 17);
+        assert_eq!(r["schema_version"], 1);
+        assert_eq!(r["input"], input);
+        assert_eq!(r["output"], output);
+        assert_eq!(r["mode"], mode);
+        assert_eq!(r["thread_limit"], 3);
+        let size = fs::metadata(root.join(output)).unwrap().len();
+        let original = fs::metadata(source).unwrap().len();
+        assert_eq!(r["output_bytes"], size);
+        assert_eq!(r["input_bytes"], original);
+        let savings = r["savings_percent"].as_f64().unwrap();
+        assert!((savings - (original as f64 - size as f64) * 100.0 / original as f64).abs() < 1e-8);
+        if mode == "fast-lossless" {
+            assert!(savings < 0.0);
+            assert!(r["effort"].is_null());
+        } else {
+            assert_eq!(
+                r["effort"],
+                if matches!(mode, "auto" | "modular") {
+                    9
+                } else {
+                    7
+                }
+            );
+        }
+        let ms = r["elapsed_ms"].as_f64().unwrap();
+        assert!((0.0..=ms).contains(&r["encode_ms"].as_f64().unwrap()));
+        if depth == 0 {
+            for key in [
+                "width",
+                "height",
+                "bit_depth",
+                "distance",
+                "bpp",
+                "mp_per_s",
+            ] {
+                assert!(r.get(key).unwrap().is_null());
+            }
+        } else {
+            assert_eq!(r["width"], 128);
+            assert_eq!(r["height"], 96);
+            assert_eq!(r["bit_depth"], depth);
+            assert_eq!(
+                r["distance"],
+                if matches!(mode, "lossless" | "fast-lossless") {
+                    0.0
+                } else {
+                    1.0
+                }
+            );
+            assert!((r["bpp"].as_f64().unwrap() - size as f64 / 1536.0).abs() < 1e-8);
+            assert!((r["mp_per_s"].as_f64().unwrap() * ms - 12.288).abs() < 1e-8);
+        }
+    }
+}
+
+#[test]
+fn stats_keep_binary_stdout_clean_even_with_verbose() {
+    let dir = Path::new("test-images");
+    for input in ["rgb.png", "rgb.jpg"] {
+        let quiet = encode_stdout(dir, &[input, "-"], &["--quiet"]);
+        let result = success(
+            cli(dir)
+                .args([input, "-", "--stats", "-v"])
+                .output()
+                .unwrap(),
+        );
+        assert!(quiet == result.stdout);
+        let stats = String::from_utf8(result.stderr).unwrap();
+        for field in [
+            "bytes",
+            "Savings",
+            "Thread limit",
+            "Elapsed",
+            "Encode",
+            &quiet.len().to_string(),
+        ] {
+            assert!(stats.contains(field), "{stats}");
+        }
+        assert!(!stats.contains("Compressed to"));
+        assert_eq!(stats.contains("MP/s"), input.ends_with("png"));
+    }
+}
+
+#[test]
+fn report_conflicts_and_failed_commits_emit_no_success() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for flags in [
+        ["--stats", "--json"],
+        ["--quiet", "--stats"],
+        ["--json", "--quiet"],
+        ["--json", "-v"],
+    ] {
+        let err = rejected(
+            cli(root)
+                .args(["-", "out.jxl"])
+                .args(flags)
+                .output()
+                .unwrap(),
+        );
+        assert!(err.contains("cannot be used with"), "{err}");
+    }
+    let err = rejected(cli(root).args(["-", "-", "--json"]).output().unwrap());
+    assert!(err.contains("file") && err.contains("--stats"), "{err}");
+    for flag in ["--stats", "--json"] {
+        let err = rejected(
+            cli(root)
+                .args(["-", "missing/out.jxl", flag])
+                .stdin(fs::File::open("test-images/rgb.jpg").unwrap())
+                .output()
+                .unwrap(),
+        );
+        assert!(err.contains("stage") && !err.contains("Savings"), "{err}");
+    }
+    assert_eq!(fs::read_dir(root).unwrap().count(), 0);
+}
+
+#[test]
+fn broken_json_pipe_reports_committed_file() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let dir = tempfile::tempdir().unwrap();
+    let mut child = cli(dir.path())
+        .args(["-", "out.jxl", "--json"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(include_bytes!("../test-images/rgb.jpg"))
+        .unwrap();
+    let err = rejected(child.wait_with_output().unwrap());
+    assert!(
+        err.contains("already committed") && err.contains("stdout"),
+        "{err}"
+    );
+    assert_eq!(
+        decode(&fs::read(dir.path().join("out.jxl")).unwrap()).width(),
+        128
+    );
+}
+
+#[test]
+fn grouped_help_and_equivalent_spellings() {
+    let root = Path::new("test-images");
+    let help =
+        |flag| String::from_utf8(success(cli(root).arg(flag).output().unwrap()).stdout).unwrap();
+    let short = help("-h");
+    let long = help("--help");
+    for heading in [
+        "Quality",
+        "JPEG",
+        "Performance",
+        "Progressive encoding",
+        "Color and metadata",
+        "HDR gain maps",
+        "Advanced settings",
+        "Output and reporting",
+    ] {
+        for text in [&short, &long] {
+            assert!(text.contains(&format!("{heading}:")), "{heading}");
+        }
+    }
+    assert!(short.len() < long.len());
+    assert!(long.contains("UltraFast"));
+    let encode = |options: &[&str]| encode_stdout(root, &["rgba.png", "-"], options);
+    assert!(
+        encode(&[
+            "--gain-map",
+            "gray16.png",
+            "--gain_map_min=-1",
+            "--strip_alpha=1"
+        ]) == encode(&[
+            "--gain_map",
+            "gray16.png",
+            "--gain-map-min",
+            "-1",
+            "--strip-alpha",
+            "1"
+        ])
+    );
+    assert!(
+        encode(&["--fast_lossless", "--num-threads=-1"])
+            == encode(&["--fast-lossless", "--num_threads", "-1"])
+    );
+}
+
+#[test]
+fn fast_lossless_embeds_exact_sidecars_and_preserves_pixels() {
+    // Little-endian TIFF, one Orientation SHORT (normal), no next IFD.
+    let tiff = b"II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x01\0\0\0\0\0\0\0";
+    let xmp = br#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"/></x:xmpmeta>"#;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("meta.tif"), tiff).unwrap();
+    fs::write(root.join("meta.xmp"), xmp).unwrap();
+    for name in [
+        "rgb.png",
+        "rgba.png",
+        "graya16.png",
+        "rgba16.png",
+        "rgb.jpg",
+    ] {
+        let source = root.join(name);
+        fs::copy(Path::new("test-images").join(name), &source).unwrap();
+        let pixels = image::open(&source).unwrap();
+        let encode = |flags: &[&str]| {
+            encode_stdout(
+                root,
+                &[name, "-", "--fast-lossless", "-j0", "--num_threads=2"],
+                flags,
+            )
+        };
+        let bare = encode(&[]);
+        assert!(bare.starts_with(&[0xff, 0x0a]));
+        for (exif, xml) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut flags = vec![];
+            if exif {
+                flags.extend(["--exif", "meta.tif"]);
+            }
+            if xml {
+                flags.extend(["--xmp", "meta.xmp"]);
+            }
+            let bytes = encode(&flags);
+            if exif || xml {
+                assert_eq!(&bytes[4..8], b"JXL ");
+            } else {
+                assert!(bytes == bare);
+            }
+            assert!(decode(&bytes) == pixels, "{name} {flags:?}");
+            let image = jxl_oxide::JxlImage::builder()
+                .read(bytes.as_slice())
+                .unwrap();
+            let boxes = image.aux_boxes();
+            let actual = boxes.first_exif().unwrap();
+            if exif {
+                let data = actual.unwrap();
+                assert_eq!(data.tiff_header_offset(), 0);
+                assert_eq!(data.payload(), tiff);
+            } else {
+                assert!(actual.is_not_found());
+            }
+            if xml {
+                assert_eq!(boxes.first_xml().unwrap(), xmp);
+            } else {
+                assert!(boxes.first_xml().is_not_found());
+            }
+        }
+    }
+}
+
+#[test]
+fn sidecar_failures_and_unsupported_maps_preserve_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let output = root.join("out.jxl");
+    fs::write(&output, b"old").unwrap();
+    fs::copy("test-images/rgb.png", root.join("in.png")).unwrap();
+    fs::create_dir(root.join("unreadable")).unwrap();
+    for flag in ["--exif", "--xmp"] {
+        for file in ["missing", "unreadable"] {
+            for mode in ["--fast-lossless", "--lossless"] {
+                let err = rejected(
+                    cli(root)
+                        .args(["in.png", "out.jxl", mode, flag, file])
+                        .output()
+                        .unwrap(),
+                );
+                assert!(
+                    err.contains(file) && err.contains(&flag[2..].to_uppercase()),
+                    "{err}"
+                );
+                assert_eq!(fs::read(&output).unwrap(), b"old");
+            }
+        }
+    }
+    let err = rejected(
+        cli(root)
+            .args([
+                "in.png",
+                "out.jxl",
+                "--fast-lossless",
+                "--gain-map",
+                "in.png",
+            ])
+            .output()
+            .unwrap(),
+    );
+    assert!(err.contains("--gain-map") && err.contains("--fast-lossless"));
+    assert_eq!(fs::read(output).unwrap(), b"old");
+}

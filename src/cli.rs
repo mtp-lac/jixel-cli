@@ -26,25 +26,31 @@ fn bounded_f32(min: f32, max: f32) -> impl Fn(&str) -> Result<f32, String> + Clo
 #[command(
     name = "jixel-cli",
     version,
-    about = "JPEG XL encoder (cjxl-compatible CLI on top of jixel)"
+    about = "JPEG XL encoder (cjxl-compatible CLI on top of jixel)",
+    after_help = "Multiword options accept either hyphens or underscores."
 )]
 pub struct Args {
     /// the input image (PNG, JPEG, GIF, JXL, WebP, EXR, ...).
+    ///
     /// Use `-` to read the image from stdin (e.g. in a pipe).
     pub input: PathBuf,
 
     /// the compressed JXL output (a regular file, default: INPUT with .jxl).
     /// Choose a different output for JXL input, e.g. photo-new.jxl.
-    /// Existing unrelated outputs are replaced.
+    ///
+    /// Existing unrelated outputs are replaced unless --no-clobber is set.
     /// Use `-` to write the JXL bytes to stdout (e.g. in a pipe).
     /// When INPUT is `-`, OUTPUT is required: no file name can be
     /// derived from stdin, so bare `jixel-cli -` is an error.
     #[arg(value_name = "OUTPUT")]
     pub output: Option<PathBuf>,
 
-    /// Target visual distance in JND units, 0.0 .. 25.0.
+    /// Visual distance, 0 to 25 (0 lossless).
+    ///
+    /// Measured in JND units.
     ///   0.0 = lossless (default for JPEG/GIF input).
     ///   1.0 = visually lossless (default otherwise).
+    #[arg(help_heading = "Quality")]
     #[arg(
         short,
         long,
@@ -53,8 +59,10 @@ pub struct Args {
     )]
     pub distance: Option<f32>,
 
-    /// Quality 0 .. 100, mapped to --distance (100 = lossless).
-    /// Mutually exclusive with --distance.
+    /// Quality, 0 to 100 (100 lossless).
+    ///
+    /// Converts to visual distance. Cannot be combined with --distance.
+    #[arg(help_heading = "Quality")]
     #[arg(
         short,
         long,
@@ -63,13 +71,16 @@ pub struct Args {
     )]
     pub quality: Option<f32>,
 
-    /// Encoder effort, 1 .. 10 (default 7): higher = more encoder search at the
+    /// Encoder effort, 1 to 10 (default 7).
+    ///
+    /// Higher effort searches more encodings at the
     /// same distance. Usually smaller output at equal quality, but the search
     /// targets the perceptual metric, so the top tier can land a few bytes
     /// above `-e 9`. Mapped onto jixel's six speed/density tiers:
     /// 1 UltraFast, 2-3 Fastest, 4-7 Fast (default), 8 Medium, 9 Slow,
     /// 10 ExtraSlow.
     /// For JPEG transcoding this controls entropy search. Rejected with --fast-lossless.
+    #[arg(help_heading = "Quality")]
     #[arg(
         short,
         long,
@@ -78,9 +89,35 @@ pub struct Args {
     )]
     pub effort: Option<u32>,
 
+    /// Lossy mode (0 VarDCT, 1 Modular, 2 auto).
+    ///
+    /// 0 = use VarDCT mode, 1 = use Modular mode, 2 = heuristic "auto"
+    /// (jixel both-arms extension). Lossy only; default VarDCT.
+    /// Rejected with --fast-lossless.
+    #[arg(help_heading = "Quality")]
+    #[arg(short, long, value_name = "MODULAR", value_enum)]
+    pub modular: Option<ModularArg>,
+
+    /// Lossless encoding, alias for --distance=0 (pixel path).
+    #[arg(help_heading = "Quality")]
+    #[arg(long)]
+    pub lossless: bool,
+
+    /// Fast lossless encoding of 8/16-bit integers.
+    ///
+    /// Supports
+    /// --num_threads, --strip_alpha, --color-space, --icc-profile,
+    /// --orientation, --exif and --xmp. No effort, distance or gain map control.
+    #[arg(help_heading = "Quality", alias = "fast_lossless")]
+    #[arg(long)]
+    pub fast_lossless: bool,
+
+    /// Transcode JPEG (1, default) or encode pixels (0).
+    ///
     /// 1 = lossless JPEG transcode (default for JPEG). 0 = encode decoded
     /// pixels without original JPEG reconstruction. Use -j 0 for metadata
     /// overrides (lossless pixels by default) or -j 0 -d 1 for lossy pixels.
+    #[arg(help_heading = "JPEG", alias = "lossless-jpeg")]
     #[arg(
         short = 'j',
         long = "lossless_jpeg",
@@ -89,8 +126,11 @@ pub struct Args {
     )]
     pub lossless_jpeg: Option<u32>,
 
+    /// Store JPEG reconstruction data.
+    ///
     /// Disable/enable storing JPEG reconstruction metadata with lossless JPEG
     /// transcoding (default 1).
+    #[arg(help_heading = "JPEG", alias = "allow-jpeg-reconstruction")]
     #[arg(
         long = "allow_jpeg_reconstruction",
         value_name = "0|1",
@@ -99,22 +139,46 @@ pub struct Args {
     )]
     pub allow_jpeg_reconstruction: u32,
 
-    /// 0 = use VarDCT mode, 1 = use Modular mode, 2 = heuristic "auto"
-    /// (jixel both-arms extension). Lossy only; default VarDCT.
+    /// Worker limit (-1 machine default, 0 single-threaded).
+    ///
+    /// Fast lossless can use fewer workers for small images.
+    #[arg(help_heading = "Performance", alias = "num-threads")]
+    #[arg(
+        long = "num_threads",
+        allow_negative_numbers = true,
+        value_name = "THREADS",
+        value_parser = clap::value_parser!(i64).range(-1..)
+    )]
+    pub num_threads: Option<i64>,
+
+    /// Trade lossless density for decoding speed.
+    ///
+    /// Higher values improve decode speed at the expense of quality or
+    /// density, 0 .. 4 (default 0). Lossless only.
     /// Rejected with --fast-lossless.
-    #[arg(short, long, value_name = "MODULAR", value_enum)]
-    pub modular: Option<ModularArg>,
+    #[arg(help_heading = "Performance", alias = "faster-decoding")]
+    #[arg(
+        long = "faster_decoding",
+        value_name = "0..4",
+        default_value_t = 0,
+        value_parser = clap::value_parser!(u32).range(0..=4)
+    )]
+    pub faster_decoding: u32,
 
     /// More progressive/responsive decoding.
+    #[arg(help_heading = "Progressive encoding")]
     #[arg(short, long)]
     pub progressive: bool,
 
+    /// Enable lossy progressive DC previews.
+    ///
     /// Progressive DC for lossy VarDCT: code the image's 1:8 DC plane as its
     /// own squeezed modular frame ahead of the main frame, letting a decoder
     /// show previews refining from 1:256 down to 1:8 before AC data arrives.
     /// Costs some size; applies to XYB frames without alpha only. Defaults to
     /// off. Lossy-only: rejected with --lossless / -d 0 / -q 100,
     /// --fast-lossless and JPEG transcoding.
+    #[arg(help_heading = "Progressive encoding", alias = "progressive-dc")]
     #[arg(
         long = "progressive_dc",
         value_name = "0|1",
@@ -122,10 +186,13 @@ pub struct Args {
     )]
     pub progressive_dc: Option<u32>,
 
+    /// Limit progressive DC preview levels.
+    ///
     /// Number of squeeze levels kept in the progressive DC frame (finest
     /// first; each level halves the preview resolution). Unset squeezes down
     /// to an 8x8 preview; values clamp to what the DC image allows. Requires
     /// --progressive_dc=1. Lossy-only.
+    #[arg(help_heading = "Progressive encoding", alias = "progressive-dc-levels")]
     #[arg(
         long = "progressive_dc_levels",
         value_name = "LEVELS",
@@ -133,15 +200,21 @@ pub struct Args {
     )]
     pub progressive_dc_levels: Option<u32>,
 
+    /// Group order for lossy progressive rendering.
+    ///
     /// Order in which a lossy VarDCT frame stores its groups, for progressive
     /// rendering (default scanline). Lossy-only: rejected with --lossless /
     /// -d 0 / -q 100, --fast-lossless and JPEG transcoding.
+    #[arg(help_heading = "Progressive encoding", alias = "group-order")]
     #[arg(long = "group_order", value_enum, default_value = "scanline")]
     pub group_order: GroupOrderArg,
 
+    /// Strip alpha (-1 auto, 0 never, 1 always, 2 if opaque).
+    ///
     /// Alpha stripping mode:
     ///   -1 = encoder chooses (strip if empty for lossy, keep for lossless)
     ///    0 = never strip.  1 = always strip.  2 = strip if fully opaque.
+    #[arg(help_heading = "Color and metadata", alias = "strip-alpha")]
     #[arg(
         long = "strip_alpha",
         allow_negative_numbers = true,
@@ -151,46 +224,11 @@ pub struct Args {
     )]
     pub strip_alpha: i8,
 
-    /// Higher values improve decode speed at the expense of quality or
-    /// density, 0 .. 4 (default 0). Lossless only.
-    /// Rejected with --fast-lossless.
-    #[arg(
-        long = "faster_decoding",
-        value_name = "0..4",
-        default_value_t = 0,
-        value_parser = clap::value_parser!(u32).range(0..=4)
-    )]
-    pub faster_decoding: u32,
-
-    /// Worker thread limit (default -1).
-    ///   -1 = machine default.  0 = do not use multithreading.
-    /// Fast lossless can use fewer workers for small images.
-    #[arg(
-        long = "num_threads",
-        allow_negative_numbers = true,
-        value_name = "THREADS",
-        value_parser = clap::value_parser!(i64).range(-1..)
-    )]
-    pub num_threads: Option<i64>,
-
-    /// 0 = do not use the container format unless it is needed (jixel's only
-    /// mode). 1 is rejected: jixel cannot force a container.
-    #[arg(long, value_name = "0|1", value_parser = clap::value_parser!(u32).range(0..=1))]
-    pub container: Option<u32>,
-
-    /// 0 = disable patches, 1 = enable. Default = encoder chooses
-    /// (enabled, but disabled automatically with --progressive).
-    #[arg(long, value_name = "0|1", value_parser = clap::value_parser!(u32).range(0..=1))]
-    pub patches: Option<u32>,
-
-    /// 0 = disable dots, 1 = enable. Default = encoder chooses
-    /// (jixel's default is disabled). Dots take effect at effort 9-10
-    /// (jixel `Speed::Slow`) and at the default decoding speed only.
-    #[arg(long, value_name = "0|1", value_parser = clap::value_parser!(u32).range(0..=1))]
-    pub dots: Option<u32>,
-
+    /// Peak intensity in nits (0 auto).
+    ///
     /// Upper bound on the intensity level present in the image, in nits.
     /// 0 = choose a sensible value based on the color encoding (default).
+    #[arg(help_heading = "Color and metadata", alias = "intensity-target")]
     #[arg(
         long = "intensity_target",
         value_name = "NITS",
@@ -199,36 +237,124 @@ pub struct Args {
     )]
     pub intensity_target: f32,
 
-    /// Minimal printing.
-    #[arg(long)]
-    pub quiet: bool,
+    /// Pixel color encoding (default: srgb). JPEG input requires -j 0.
+    #[arg(help_heading = "Color and metadata", alias = "color_space")]
+    #[arg(long, value_enum)]
+    pub color_space: Option<ColorSpaceArg>,
 
-    /// Verbose printing; can be repeated.
-    #[arg(short, long, action = ArgAction::Count)]
-    pub verbose: u8,
+    /// Embed an ICC profile from file. JPEG input requires -j 0.
+    #[arg(help_heading = "Color and metadata", alias = "icc_profile")]
+    #[arg(long, value_name = "ICC_FILE")]
+    pub icc_profile: Option<PathBuf>,
 
-    // ---------- jixel-only extensions (no cjxl equivalent) ----------
-    /// Lossless encoding, alias for --distance=0 (pixel path).
-    #[arg(long)]
-    pub lossless: bool,
+    /// EXIF orientation value (1-8) to signal for display. JPEG input requires -j 0.
+    #[arg(help_heading = "Color and metadata")]
+    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=8))]
+    pub orientation: Option<u8>,
 
-    /// jixel fast-lossless encoder (8/16-bit integer images only). Supports
-    /// --num_threads, --strip_alpha, --color-space, --icc-profile and
-    /// --orientation. No effort or distance control.
+    /// Embed raw TIFF bytes without an EXIF offset or box header.
+    #[arg(help_heading = "Color and metadata")]
+    #[arg(long, value_name = "EXIF_FILE")]
+    pub exif: Option<PathBuf>,
+
+    /// Embed the original XMP packet without a box header.
+    #[arg(help_heading = "Color and metadata")]
+    #[arg(long, value_name = "XMP_FILE")]
+    pub xmp: Option<PathBuf>,
+
+    /// Attach an HDR gain map.
+    ///
+    /// Supply the map image. Requires -j 0 for JPEG and excludes --fast-lossless.
+    #[arg(help_heading = "HDR gain maps", alias = "gain_map")]
+    #[arg(long, value_name = "FILE")]
+    pub gain_map: Option<PathBuf>,
+
+    /// Alternate HDR color space.
+    ///
+    /// Requires --gain-map. Defaults to the primary --color-space.
+    #[arg(
+        help_heading = "HDR gain maps",
+        alias = "gain_map_alternate_color_space"
+    )]
+    #[arg(long, value_enum, value_name = "COLOR")]
+    pub gain_map_alternate_color_space: Option<ColorSpaceArg>,
+
+    /// Alternate HDR ICC profile.
+    ///
+    /// Requires --gain-map.
+    #[arg(
+        help_heading = "HDR gain maps",
+        alias = "gain-map-alternate-icc-profile"
+    )]
+    #[arg(long = "gain_map_alternate_icc_profile", value_name = "ICC_FILE")]
+    pub gain_map_alternate_icc_profile: Option<PathBuf>,
+
+    /// Minimum log2 gain in the gain map (default 0.0).
+    /// Requires --gain-map.
+    #[arg(help_heading = "HDR gain maps", alias = "gain-map-min")]
+    #[arg(long = "gain_map_min", allow_negative_numbers = true, value_name = "GAIN", value_parser = bounded_f32(-64.0, 0.0))]
+    pub gain_map_min: Option<f32>,
+
+    /// Maximum log2 gain in the gain map (default 2.0).
+    /// Requires --gain-map.
+    #[arg(help_heading = "HDR gain maps", alias = "gain-map-max")]
+    #[arg(long = "gain_map_max", value_name = "GAIN", value_parser = bounded_f32(0.0, 64.0))]
+    pub gain_map_max: Option<f32>,
+
+    /// HDR headroom of the base (SDR) image in stops (log2), default 0.0.
+    /// Requires --gain-map.
+    #[arg(help_heading = "HDR gain maps", alias = "base-hdr-headroom")]
+    #[arg(long = "base_hdr_headroom", value_name = "STOPS")]
+    pub base_hdr_headroom: Option<f32>,
+
+    /// HDR headroom of the alternate (HDR) image in stops (log2), default 2.0.
+    /// Requires --gain-map.
+    #[arg(help_heading = "HDR gain maps", alias = "alternate-hdr-headroom")]
+    #[arg(long = "alternate_hdr_headroom", value_name = "STOPS")]
+    pub alternate_hdr_headroom: Option<f32>,
+
+    /// Encode the gain map losslessly.
+    ///
+    /// By default the encoder uses lossy compression for the map.
+    /// Requires --gain-map.
+    #[arg(help_heading = "HDR gain maps", alias = "gain_map_lossless")]
     #[arg(long)]
-    pub fast_lossless: bool,
+    pub gain_map_lossless: bool,
+
+    /// Enable patches (auto by default).
+    ///
+    /// 0 = disable patches, 1 = enable. Default = encoder chooses
+    /// (enabled, but disabled automatically with --progressive).
+    #[arg(help_heading = "Advanced settings")]
+    #[arg(long, value_name = "0|1", value_parser = clap::value_parser!(u32).range(0..=1))]
+    pub patches: Option<u32>,
+
+    /// Enable dots at effort 9 or 10.
+    ///
+    /// 0 = disable dots, 1 = enable. Default = encoder chooses
+    /// (jixel's default is disabled). Dots take effect at effort 9-10
+    /// (jixel `Speed::Slow`) and at the default decoding speed only.
+    #[arg(help_heading = "Advanced settings")]
+    #[arg(long, value_name = "0|1", value_parser = clap::value_parser!(u32).range(0..=1))]
+    pub dots: Option<u32>,
 
     /// Enable experimental spline detection (jixel; needs effort >= 9).
+    #[arg(help_heading = "Advanced settings")]
     #[arg(long)]
     pub splines: bool,
 
+    /// Enable learned rate pricing.
+    ///
     /// Learned rate pricing (jixel-only; default on).
     /// 0 = disable, 1 = enable. Chooses VarDCT transforms by what each
     /// candidate costs under the image's own coefficient statistics instead of
     /// a fixed rate model. Takes effect at effort 9-10 (jixel `Speed::Slow`).
+    #[arg(help_heading = "Advanced settings", alias = "learned_rate")]
     #[arg(long, value_name = "0|1", default_value_t = 1, value_parser = clap::value_parser!(u32).range(0..=1))]
     pub learned_rate: u32,
 
+    /// Perceptual metric for lossy encoding.
+    ///
     /// Perceptual metric the lossy encoder tunes its rate-distortion decisions
     /// for (jixel-only, new in jixel 0.4.1; default `ssimulacra2`).
     /// `ssimulacra2` = SSIMULACRA 2; `cvvdp` = ColorVideoVDP (via cvvdp-lite),
@@ -237,76 +363,56 @@ pub struct Args {
     /// additionally requires the XYB coding transform (the default; see
     /// --coding-transform). Lossy-only: rejected with --lossless,
     /// --fast-lossless and JPEG transcoding.
+    #[arg(help_heading = "Advanced settings")]
     #[arg(long, value_enum, default_value = "ssimulacra2")]
     pub arbiter: ArbiterArg,
 
+    /// Lossy color transform.
+    ///
     /// Color transform that lossy frames are coded in (jixel-only; default `xyb`).
     /// `xyb` = perceptual XYB (default); `ycbcr` = JPEG-matrix Cb/Y/Cr;
     /// `rgb` = samples unchanged, coded as R/G/B. Lossy-only: rejected with
     /// --lossless, --fast-lossless and JPEG transcoding.
+    #[arg(help_heading = "Advanced settings", alias = "coding_transform")]
     #[arg(long, value_enum, default_value = "xyb")]
     pub coding_transform: CodingTransformArg,
 
-    /// Pixel color encoding (default: srgb). JPEG input requires -j 0.
-    #[arg(long, value_enum)]
-    pub color_space: Option<ColorSpaceArg>,
+    /// Allow automatic containers (0 only).
+    ///
+    /// 0 = do not use the container format unless it is needed (jixel's only
+    /// mode). 1 is rejected: jixel cannot force a container.
+    #[arg(help_heading = "Output and reporting")]
+    #[arg(long, value_name = "0|1", value_parser = clap::value_parser!(u32).range(0..=1))]
+    pub container: Option<u32>,
 
-    /// Embed an ICC profile from file. JPEG input requires -j 0.
-    #[arg(long, value_name = "ICC_FILE")]
-    pub icc_profile: Option<PathBuf>,
-
-    /// EXIF orientation value (1-8) to signal for display. JPEG input requires -j 0.
-    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=8))]
-    pub orientation: Option<u8>,
-
-    /// Embed EXIF/TIFF metadata from file (forces the container form).
-    #[arg(long, value_name = "EXIF_FILE")]
-    pub exif: Option<PathBuf>,
-
-    /// Embed an XMP packet from file (forces the container form).
-    #[arg(long, value_name = "XMP_FILE")]
-    pub xmp: Option<PathBuf>,
-
-    /// Attach an HDR gain map to the image. The FILE must contain the gain
-    /// map image data. JPEG input requires -j 0.
-    #[arg(long, value_name = "FILE")]
-    pub gain_map: Option<PathBuf>,
-
-    /// Alternate (HDR) color space for the gain map's alternate rendition.
-    /// Requires --gain-map. Defaults to the primary --color-space.
-    #[arg(long, value_enum, value_name = "COLOR")]
-    pub gain_map_alternate_color_space: Option<ColorSpaceArg>,
-
-    /// Alternate (HDR) ICC profile for the gain map's alternate rendition.
-    /// Requires --gain-map.
-    #[arg(long = "gain_map_alternate_icc_profile", value_name = "ICC_FILE")]
-    pub gain_map_alternate_icc_profile: Option<PathBuf>,
-
-    /// Maximum log2 gain in the gain map (default 2.0).
-    /// Requires --gain-map.
-    #[arg(long = "gain_map_max", value_name = "GAIN", value_parser = bounded_f32(0.0, 64.0))]
-    pub gain_map_max: Option<f32>,
-
-    /// Minimum log2 gain in the gain map (default 0.0).
-    /// Requires --gain-map.
-    #[arg(long = "gain_map_min", allow_negative_numbers = true, value_name = "GAIN", value_parser = bounded_f32(-64.0, 0.0))]
-    pub gain_map_min: Option<f32>,
-
-    /// HDR headroom of the base (SDR) image in stops (log2), default 0.0.
-    /// Requires --gain-map.
-    #[arg(long = "base_hdr_headroom", value_name = "STOPS")]
-    pub base_hdr_headroom: Option<f32>,
-
-    /// HDR headroom of the alternate (HDR) image in stops (log2), default 2.0.
-    /// Requires --gain-map.
-    #[arg(long = "alternate_hdr_headroom", value_name = "STOPS")]
-    pub alternate_hdr_headroom: Option<f32>,
-
-    /// Encode the gain map losslessly. Default: lossy (same distance as the
-    /// primary image).
-    /// Requires --gain-map.
+    /// Refuse to overwrite an existing output file. Requires file output.
+    #[arg(help_heading = "Output and reporting", alias = "no_clobber")]
     #[arg(long)]
-    pub gain_map_lossless: bool,
+    pub no_clobber: bool,
+
+    /// Print detailed size, speed and timing statistics to stderr.
+    ///
+    /// Safe with binary stdout and -v. Conflicts with --quiet and --json.
+    #[arg(help_heading = "Output and reporting")]
+    #[arg(long, conflicts_with_all = ["quiet", "json"])]
+    pub stats: bool,
+
+    /// Write a JSON report to stdout after saving the output file.
+    ///
+    /// Requires file output. Conflicts with --quiet, -v and --stats.
+    #[arg(help_heading = "Output and reporting")]
+    #[arg(long, conflicts_with_all = ["quiet", "verbose"])]
+    pub json: bool,
+
+    /// Minimal printing.
+    #[arg(help_heading = "Output and reporting")]
+    #[arg(long)]
+    pub quiet: bool,
+
+    /// Verbose printing; can be repeated.
+    #[arg(help_heading = "Output and reporting")]
+    #[arg(short, long, action = ArgAction::Count)]
+    pub verbose: u8,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]

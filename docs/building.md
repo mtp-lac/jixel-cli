@@ -40,7 +40,8 @@ or expired token, rerun the failed publishing job or wait for the next stable
 poll.
 
 The prepare job checks publishing conditions and shell error handling before
-releasing. Run these regression checks locally with PyYAML installed:
+releasing. Run these regression checks locally with PyYAML installed and Bash on PATH.
+On Windows, put Git Bash before the WSL launcher in PATH for this session.
 
 ```powershell
 python -m pip install PyYAML==6.0.3
@@ -58,7 +59,9 @@ cargo build --release        # -> target\release\jixel-cli.exe
 
 Run `cargo test` for the Rust regressions. On Windows this covers file
 identity and replacement failures, signed arguments, JPEG reconstruction,
-metadata validation and multigroup fast-lossless round trips.
+no-clobber races, report streams, sidecar contents and multigroup
+fast-lossless round trips. The ownership tests check that removing alpha
+reuses the decoded allocation at the original sample depth.
 
 Build the CLI and verifier together so both decode JPEG pixels with the
 same dependencies. The matrix clears `test-output/*.jxl` in its working
@@ -66,12 +69,40 @@ copy. The checked-in fixtures are sufficient for these tests.
 
 ```powershell
 cargo build --release --bins --example verify
-.\run-tests.ps1                              # 107-case cjxl-syntax matrix
+.\run-tests.ps1                              # 114-case cjxl-syntax matrix
 .\target\release\examples\verify.exe         # 59 decode checks (jxl-oxide)
 ```
 
-`verify` decodes every output with **jxl-oxide** (independent pure-Rust
+`verify` decodes 59 selected outputs with **jxl-oxide** (independent pure-Rust
 decoder, also the JXL input decoder): 22 lossless streams must round-trip
 **bit-exact** (including 32-bit float RGB and RGBA, every effort tier, and
-JXL input), lossy streams must decode with sane PSNR. The Windows run passed
-**30/30 Rust tests, 107/107 CLI cases and 59/59 verification cases**.
+JXL input), lossy streams must decode with sane PSNR.
+The matrix also exercises file protection,
+JSON, statistics on binary pipes, alternate spellings and fast-lossless XMP.
+
+### Comparing builds on Windows
+
+Use [the benchmark runner](../benchmarks/README.md) for the optional synthetic
+smoke and large-image cases. Record both executable hashes and keep the same
+Cargo resolution for the CLI and verifier. The ignored lockfile must exist
+before using `--locked`. On a fresh checkout, `cargo test` creates it.
+
+The following PowerShell commands keep the release matrix isolated from
+existing outputs. Run from the repository root.
+
+```powershell
+cargo build --locked --release --bins --example verify --target-dir target/second-update/candidate
+if ($LASTEXITCODE) { throw 'Build failed' }
+$release = Resolve-Path target/second-update/candidate/release
+$scratch = New-Item -ItemType Directory (Join-Path $env:TEMP ([guid]::NewGuid().ToString()))
+Copy-Item -Recurse test-images,run-tests.ps1 -Destination $scratch
+New-Item -ItemType Directory "$scratch/target/release" | Out-Null
+Copy-Item "$release/jixel-cli.exe" "$scratch/target/release/"
+Push-Location $scratch
+try {
+    pwsh -NoProfile -File ./run-tests.ps1
+    if ($LASTEXITCODE) { throw 'Matrix failed' }
+    & "$release/examples/verify.exe"
+    if ($LASTEXITCODE) { throw 'Verification failed' }
+} finally { Pop-Location }
+```

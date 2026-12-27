@@ -24,14 +24,14 @@ function Run-Case {
     $out = $Params[1]
     if (-not (Test-Path $out)) { Write-Host "FAIL no output file" -ForegroundColor Red; $script:fail++; return }
     $b = [System.IO.File]::ReadAllBytes((Resolve-Path $out).Path)
-    $sig = if ($b[0] -eq 0xFF -and $b[1] -eq 0x0A) { "bare" }
+    $actualSig = if ($b[0] -eq 0xFF -and $b[1] -eq 0x0A) { "bare" }
         elseif ($b.Length -ge 12 -and $b[0] -eq 0 -and $b[4] -eq 0x4A -and $b[5] -eq 0x58 -and $b[6] -eq 0x4C -and $b[7] -eq 0x20) { "container" }
         else { "BAD" }
-    if ($Sig -ne "any" -and $sig -ne $Sig) {
-        Write-Host "FAIL expected signature $Sig, got $sig" -ForegroundColor Red; $script:fail++; return
+    if ($Sig -ne "any" -and $actualSig -ne $Sig) {
+        Write-Host "FAIL expected signature $Sig, got $actualSig" -ForegroundColor Red; $script:fail++; return
     }
-    if ($sig -eq "BAD") { Write-Host "FAIL bad magic" -ForegroundColor Red; $script:fail++; return }
-    Write-Host ("OK  {0} bytes ({1})" -f $b.Length, $sig) -ForegroundColor Green
+    if ($actualSig -eq "BAD") { Write-Host "FAIL bad magic" -ForegroundColor Red; $script:fail++; return }
+    Write-Host ("OK  {0} bytes ({1})" -f $b.Length, $actualSig) -ForegroundColor Green
     $script:pass++
 }
 
@@ -151,15 +151,20 @@ function Run-PipeCase {
 Run-PipeCase "pipe-stdin-file"   "$exe - $dir\pipe-stdin-file.jxl --quiet < $img" "$dir\pipe-stdin-file.jxl"
 Run-PipeCase "pipe-file-stdout"  "$exe $img - --quiet > $dir\pipe-file-stdout.jxl" "$dir\pipe-file-stdout.jxl"
 Run-PipeCase "pipe-stdin-stdout" "$exe - - --quiet < $img > $dir\pipe-stdin-stdout.jxl" "$dir\pipe-stdin-stdout.jxl"
-Run-PipeCase "pipe-jpeg-stdin"   "$exe - $dir\pipe-jpeg-stdin.jxl --quiet < test-images\rgb.jpg" "$dir\pipe-jpeg-stdin.jxl" -Sig "container"
+Run-PipeCase "pipe-jpeg-stdin"   "$exe - $dir\pipe-jpeg-stdin.jxl --quiet < test-images\rgb.jpg" "$dir\pipe-jpeg-stdin.jxl" -ExpectedSig "container"
 Run-PipeCase "pipe-jxl-stdin"    "$exe - $dir\pipe-jxl-stdin.jxl --quiet < test-images\rgb.jxl" "$dir\pipe-jxl-stdin.jxl"
 # error cases: bare `-` needs an explicit OUTPUT; empty stdin has no image
 Run-PipeCase "err-bare-dash"     "$exe - --quiet" "" -Fail
 Run-PipeCase "err-empty-stdin"   "$exe - $dir\neg-pipe1.jxl --quiet < NUL" "" -Fail
-# No Windows case for stdout write failure (e.g. broken pipe): a small output
-# fits the pipe buffer, so the failure is timing-dependent here. It is covered
-# by `write_output` returning Err on write failure (unit test: file target)
-# and a Linux `| head -c 10` broken-pipe check.
+# Rust process tests close pipe readers before feeding stdin to check write errors.
+Run-PipeCase "stats-pipe" "$exe - - --stats < $img > $dir\stats.jxl" "$dir\stats.jxl"
+Run-PipeCase "json-file" "$exe $img $dir\report.jxl --json > $dir\report.json" "$dir\report.jxl"
+Run-PipeCase "err-json-stdout" "$exe - - --json < NUL" "" -Fail
+Run-Case "new-output" @($img, "$dir\new.jxl", "--no_clobber", "--fast_lossless", "--num-threads", "-1")
+Run-Case "err-existing-output" @($img, "$dir\new.jxl", "--no-clobber") -Fail
+Set-Content -LiteralPath "$dir\packet.xmp" -Value '<x:xmpmeta xmlns:x="adobe:ns:meta/"/>' -Encoding ascii
+Run-Case "fast-xmp" @($rgba, "$dir\fast-xmp.jxl", "--fast-lossless", "--xmp", "$dir\packet.xmp") -Sig "container"
+Run-Case "err-fast-map" @($img, "$dir\fast-map.jxl", "--fast-lossless", "--gain_map", $img) -Fail
 
 # --- error cases (must exit non-zero) ---
 Run-Case "err-jpeg-dist"     @("test-images\rgb.jpg", "$dir\neg1.jxl", "-d", "1.0") -Fail
