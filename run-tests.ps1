@@ -75,6 +75,7 @@ Run-Case "p3-color"          @($img, "$dir\p3-color.jxl", "--color-space", "disp
 Run-Case "lossless-q100"     @($img, "$dir\lossless-q100.jxl", "-q", "100")
 Run-Case "lossless-d0"       @($img, "$dir\lossless-d0.jxl", "-d", "0")
 Run-Case "fast-lossless"     @($img, "$dir\fast-lossless.jxl", "--fast-lossless")
+Run-Case "fl-threads"        @($img, "$dir\fl-threads.jxl", "--fast-lossless", "--num_threads", "4")
 Run-Case "threads-0"         @($img, "$dir\threads-0.jxl", "-q", "100", "--num_threads", "0")
 Run-Case "threads-4"         @($img, "$dir\threads-4.jxl", "-q", "100", "--num_threads", "4")
 Run-Case "fd3-lossless"      @($img, "$dir\fd3-lossless.jxl", "-q", "100", "--faster_decoding", "3")
@@ -181,7 +182,6 @@ Run-Case "err-fl-fasterdec"  @($img, "$dir\neg13.jxl", "--fast-lossless", "--fas
 Run-Case "err-fl-intensity"  @($img, "$dir\neg14.jxl", "--fast-lossless", "--intensity_target", "1000") -Fail
 Run-Case "err-fl-effort"     @($img, "$dir\neg15.jxl", "--fast-lossless", "-e", "3") -Fail
 Run-Case "err-fl-modular"    @($img, "$dir\neg16.jxl", "--fast-lossless", "-m", "1") -Fail
-Run-Case "err-fl-threads"    @($img, "$dir\neg17.jxl", "--fast-lossless", "--num_threads", "4") -Fail
 Run-Case "err-fl-splines"    @($img, "$dir\neg18.jxl", "--fast-lossless", "--splines") -Fail
 Run-Case "err-fl-dots"       @($img, "$dir\neg19.jxl", "--fast-lossless", "--dots", "1") -Fail
 

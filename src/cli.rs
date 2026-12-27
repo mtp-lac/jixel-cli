@@ -7,8 +7,7 @@ use std::path::PathBuf;
 
 use clap::{ArgAction, Parser, ValueEnum};
 use jixel::{
-    Arbiter, CodingTransform, ColorEncoding, DecodingSpeed, FlMeta, GroupOrder, LossyModular,
-    Speed,
+    Arbiter, CodingTransform, ColorEncoding, DecodingSpeed, FlMeta, GroupOrder, LossyModular, Speed,
 };
 
 /// Parse a bounded float flag value with a cjxl-style message.
@@ -34,7 +33,9 @@ pub struct Args {
     /// Use `-` to read the image from stdin (e.g. in a pipe).
     pub input: PathBuf,
 
-    /// the compressed JXL output file (default: INPUT with .jxl).
+    /// the compressed JXL output (a regular file, default: INPUT with .jxl).
+    /// Choose a different output for JXL input, e.g. photo-new.jxl.
+    /// Existing unrelated outputs are replaced.
     /// Use `-` to write the JXL bytes to stdout (e.g. in a pipe).
     /// When INPUT is `-`, OUTPUT is required: no file name can be
     /// derived from stdin, so bare `jixel-cli -` is an error.
@@ -68,7 +69,7 @@ pub struct Args {
     /// above `-e 9`. Mapped onto jixel's six speed/density tiers:
     /// 1 UltraFast, 2-3 Fastest, 4-7 Fast (default), 8 Medium, 9 Slow,
     /// 10 ExtraSlow.
-    /// Rejected with --fast-lossless (that encoder has no effort control).
+    /// For JPEG transcoding this controls entropy search. Rejected with --fast-lossless.
     #[arg(
         short,
         long,
@@ -77,8 +78,9 @@ pub struct Args {
     )]
     pub effort: Option<u32>,
 
-    /// 0 = decode JPEG input to pixels and reencode; 1 = losslessly transcode
-    /// JPEG data (default 1 when the input is a JPEG).
+    /// 1 = lossless JPEG transcode (default for JPEG). 0 = encode decoded
+    /// pixels without original JPEG reconstruction. Use -j 0 for metadata
+    /// overrides (lossless pixels by default) or -j 0 -d 1 for lossy pixels.
     #[arg(
         short = 'j',
         long = "lossless_jpeg",
@@ -142,6 +144,7 @@ pub struct Args {
     ///    0 = never strip.  1 = always strip.  2 = strip if fully opaque.
     #[arg(
         long = "strip_alpha",
+        allow_negative_numbers = true,
         value_name = "-1|0|1|2",
         default_value_t = -1,
         value_parser = clap::value_parser!(i8).range(-1..=2)
@@ -159,11 +162,12 @@ pub struct Args {
     )]
     pub faster_decoding: u32,
 
-    /// Number of worker threads (default -1).
+    /// Worker thread limit (default -1).
     ///   -1 = machine default.  0 = do not use multithreading.
-    /// Rejected with --fast-lossless (that encoder is single-threaded).
+    /// Fast lossless can use fewer workers for small images.
     #[arg(
         long = "num_threads",
+        allow_negative_numbers = true,
         value_name = "THREADS",
         value_parser = clap::value_parser!(i64).range(-1..)
     )]
@@ -208,9 +212,9 @@ pub struct Args {
     #[arg(long)]
     pub lossless: bool,
 
-    /// jixel fast-lossless encoder (8/16-bit integer images only). Accepts only
-    /// color metadata, --strip_alpha, --color-space, --icc-profile and
-    /// --orientation; other encoder options are rejected rather than ignored.
+    /// jixel fast-lossless encoder (8/16-bit integer images only). Supports
+    /// --num_threads, --strip_alpha, --color-space, --icc-profile and
+    /// --orientation. No effort or distance control.
     #[arg(long)]
     pub fast_lossless: bool,
 
@@ -243,15 +247,15 @@ pub struct Args {
     #[arg(long, value_enum, default_value = "xyb")]
     pub coding_transform: CodingTransformArg,
 
-    /// Color encoding written into the codestream (jixel presets).
-    #[arg(long, value_enum, default_value = "srgb")]
-    pub color_space: ColorSpaceArg,
+    /// Pixel color encoding (default: srgb). JPEG input requires -j 0.
+    #[arg(long, value_enum)]
+    pub color_space: Option<ColorSpaceArg>,
 
-    /// Embed an ICC profile from file (forces the container form).
+    /// Embed an ICC profile from file. JPEG input requires -j 0.
     #[arg(long, value_name = "ICC_FILE")]
     pub icc_profile: Option<PathBuf>,
 
-    /// EXIF orientation value (1-8) to signal for display.
+    /// EXIF orientation value (1-8) to signal for display. JPEG input requires -j 0.
     #[arg(long, value_parser = clap::value_parser!(u8).range(1..=8))]
     pub orientation: Option<u8>,
 
@@ -264,7 +268,7 @@ pub struct Args {
     pub xmp: Option<PathBuf>,
 
     /// Attach an HDR gain map to the image. The FILE must contain the gain
-    /// map image data (PNG/RGB/etc, decoded by the `image` crate).
+    /// map image data. JPEG input requires -j 0.
     #[arg(long, value_name = "FILE")]
     pub gain_map: Option<PathBuf>,
 
@@ -285,7 +289,7 @@ pub struct Args {
 
     /// Minimum log2 gain in the gain map (default 0.0).
     /// Requires --gain-map.
-    #[arg(long = "gain_map_min", value_name = "GAIN", value_parser = bounded_f32(-64.0, 0.0))]
+    #[arg(long = "gain_map_min", allow_negative_numbers = true, value_name = "GAIN", value_parser = bounded_f32(-64.0, 0.0))]
     pub gain_map_min: Option<f32>,
 
     /// HDR headroom of the base (SDR) image in stops (log2), default 0.0.
@@ -391,6 +395,10 @@ impl From<GroupOrderArg> for GroupOrder {
 }
 
 impl Args {
+    pub fn color_space(&self) -> ColorSpaceArg {
+        self.color_space.unwrap_or(ColorSpaceArg::Srgb)
+    }
+
     /// cjxl's `--effort` default is 7 (jixel `Speed::Fast`).
     pub fn effort(&self) -> u32 {
         self.effort.unwrap_or(7)
@@ -477,23 +485,29 @@ impl Args {
         self.group_order == GroupOrderArg::Scanline
     }
 
-    /// Validate that gain-map-only options are not used without --gain-map,
-    /// and that --gain-map is not used with --fast-lossless.
+    /// Validate that gain-map-only options are not used without --gain-map.
     pub fn validate_gain_map(&self) -> Result<(), String> {
         if self.gain_map.is_none() {
             for (is_set, flag) in [
-                (self.gain_map_alternate_color_space.is_some(), "--gain_map_alternate_color_space"),
-                (self.gain_map_alternate_icc_profile.is_some(), "--gain_map_alternate_icc_profile"),
+                (
+                    self.gain_map_alternate_color_space.is_some(),
+                    "--gain-map-alternate-color-space",
+                ),
+                (
+                    self.gain_map_alternate_icc_profile.is_some(),
+                    "--gain_map_alternate_icc_profile",
+                ),
                 (self.gain_map_max.is_some(), "--gain_map_max"),
                 (self.gain_map_min.is_some(), "--gain_map_min"),
                 (self.base_hdr_headroom.is_some(), "--base_hdr_headroom"),
-                (self.alternate_hdr_headroom.is_some(), "--alternate_hdr_headroom"),
-                (self.gain_map_lossless, "--gain_map_lossless"),
+                (
+                    self.alternate_hdr_headroom.is_some(),
+                    "--alternate_hdr_headroom",
+                ),
+                (self.gain_map_lossless, "--gain-map-lossless"),
             ] {
                 if is_set {
-                    return Err(format!(
-                        "{flag} requires --gain-map to also be specified"
-                    ));
+                    return Err(format!("{flag} requires --gain-map to also be specified"));
                 }
             }
         }

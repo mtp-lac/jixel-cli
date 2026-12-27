@@ -2,7 +2,7 @@
 
 Review of `jixel-cli` against **libjxl's `cjxl`** (main branch,
 `tools/cjxl_main.cc`), 2026-10. Goal: same invocation syntax and flag
-semantics for everything the jixel 0.5.7 public API can express. jixel-only
+semantics for everything the jixel 0.6.0 public API can express. jixel-only
 extensions are listed separately; flags jixel cannot implement are *not*
 silently accepted.
 
@@ -16,9 +16,18 @@ jixel-cli  [OPTIONS] INPUT [OUTPUT]
 | cjxl | jixel-cli | Notes |
 |------|-----------|-------|
 | `INPUT` (required) | `INPUT` (required) | ✓ |
-| `OUTPUT` (required) | `OUTPUT` (optional) | jixel-cli derives `INPUT.jxl` when omitted (intentional superset; every cjxl invocation still works) |
+| `OUTPUT` (required) | `OUTPUT` (optional) | Omission replaces the input extension with `.jxl`. Use a distinct name for JXL input. |
 | `INPUT` (file) | `INPUT` = `-` | jixel-cli extension: reads the image bytes from stdin (issue #2) |
 | `OUTPUT` (file) | `OUTPUT` = `-` | jixel-cli extension: writes the JXL bytes to stdout (issue #2); all status output goes to stderr, so stdout stays binary-clean |
+
+Use regular files for output paths and `-` for stdout. The CLI rejects
+aliases of the source, including hard links and Windows
+case variants on case-insensitive volumes. The CLI writes a temporary file
+in the destination directory and closes it before replacing the output.
+Other hard links retain the old contents. An output symlink to an unrelated
+file is replaced at the link itself. Permissions and attributes may change.
+Windows can reject replacement when a handle denies delete sharing. The old
+output survives a failed rename.
 
 ### stdin/stdout pipes (`-`, issue #2)
 
@@ -38,12 +47,10 @@ file-based; only the positional `INPUT`/`OUTPUT` accept `-`.
 Windows binary mode: Rust's `std::io::Stdin`/`Stdout` read and write via the
 Win32 `ReadFile`/`WriteFile` APIs, not the C runtime stdio, so there is no
 CRT text-mode CRLF translation to disable — piped stdin/stdout are already
-binary. Verified on Windows on 2026-12-09: the `run-tests.ps1` pipe cases
-(stdin→file, file→stdout, stdin→stdout, JPEG via stdin, and the bare-`-` /
-empty-stdin error cases, all through `cmd /c` redirection) passed as part of
-a 103/103 run on jixel 0.5.16. The one case with no Windows coverage is
-stdout write failure (broken pipe), which is timing-dependent there; it is
-covered by the Linux broken-pipe check and the `write_output` error path.
+binary. The Windows matrix covers file and pipe conversions, JPEG via stdin,
+bare `-` and empty stdin. The Rust integration test closes the stdout reader
+before supplying stdin, so a broken pipe reliably exercises the write error
+and exit code 1.
 When capturing stdout in PowerShell, use `cmd /c "... > out.jxl"` — PowerShell
 `>` re-encodes binary output.
 
@@ -62,16 +69,21 @@ When capturing stdout in PowerShell, use `cmd /c "... > out.jxl"` — PowerShell
 | `--progressive_dc <0\|1>` | number of progressive-DC frames (-1/0/1/2) | ✓ partial: jixel exposes a bool (progressive DC frame on/off), not cjxl's -1..2 frame count; `1` = on, `0`/unset = off (matches jixel's default). Lossy varDCT-only (XYB frames without alpha). The finer cjxl `1`/`2` distinction maps to `--progressive_dc_levels` |
 | `--group_order <0\|1>` | 0 scanline, 1 center-first (default 0) | ✓ via `--group_order <scanline\|center-first\|diagonals>`; `diagonals` is a jixel extension (no cjxl equivalent) |
 | `-m, --modular <0\|1>` | 0 VarDCT, 1 Modular (lossy) | ✓; extension value `2`/`auto` = jixel's both-arms heuristic |
-| `-j, --lossless_jpeg <0\|1>` (default 1 for JPEG magic) | implicit JPEG transcode; forced off for non-JPEG; error if combined with non-zero distance | ✓ identical auto-detect (FFD8 magic), identical note "Implicit-default for JPEG is lossless-transcoding...", identical conflict error |
-| `--allow_jpeg_reconstruction <0\|1>` | store/drop JBRD reconstruction box | ✓ (dropping yields a bare codestream, like cjxl) |
-| `--num_threads <-1\|0\|N>` | -1 machine default, 0 no MT | ✓ (0 maps to jixel 1 thread) |
+| `-j, --lossless_jpeg <0\|1>` (default 1 for JPEG magic) | implicit JPEG transcode; forced off for non-JPEG; error if combined with non-zero distance | ✓ JPEG detected by FFD8, including stdin. Effort sets entropy search speed. |
+| `--allow_jpeg_reconstruction <0\|1>` | store/drop JBRD reconstruction box | ✓ Disabling reconstruction yields a bare stream for `rgb.jpg`. Source metadata can still require a container. |
+| `--num_threads <-1\|0\|N>` | -1 machine default, 0 no MT | ✓ 0 maps to one worker, including fast lossless. Both `--num_threads -1` and `--num_threads=-1` work. |
 | `--faster_decoding <0..4>` | decode-speed vs density | ✓ mapped to jixel's 3 levels: 0→Slow, 1–2→Fast, 3–4→Fastest (lossless only, same as jixel) |
 | `--patches <0\|1>` | encoder chooses default | ✓ default = enabled, auto-disabled with `--progressive` (cjxl rule) |
 | `--dots <0\|1>` | encoder chooses default (default: off) | ✓ maps to jixel 0.3.4 `EncodeConfig::dots`; `--dots=1` turns it on. Needs the `splines` Cargo feature (enabled here) and takes effect at effort 9-10 |
 | `--intensity_target <nits>` | 0 = auto | ✓ |
 | `--container <0\|1>` | 1 forces container | accepts `0`/unset only; `1` **errors**: jixel has no force-container API (metadata auto-switches to container exactly like cjxl's forced promotion) |
 | Exit codes | 0 ok/help/version, 1 parse/arg/run errors | ✓ (clap's default 2 is remapped to 1) |
-| Status lines | `Encoding [VarDCT\|Modular\|JPEG, dX.ddd\|lossless\|lossless transcode, effort: N]`, `Compressed to N bytes (x.xxx bpp).`, `Using N threads, average speed: X MP/s.` | ✓ reproduced (`--fast-lossless` prints `Encoding [Modular, lossless, fast-lossless]` and omits the thread count, since that encoder has neither knob) |
+| Status lines | `Encoding [VarDCT\|Modular\|JPEG, dX.ddd\|lossless\|lossless transcode, effort: N]`, `Compressed to N bytes (x.xxx bpp).`, `Using N threads, average speed: X MP/s.` | ✓ reproduced. `--fast-lossless` prints `Encoding [Modular, lossless, fast-lossless]` and omits the thread count. |
+
+JPEG transcoding rejects `--icc-profile`, `--orientation`, explicit
+`--color-space` (including `srgb`), `--exif`, `--xmp` and `--gain-map`.
+Use `-j 0` to encode decoded pixels without original JPEG reconstruction.
+For lossy options also choose a positive distance or quality below 100.
 
 ## jixel-only extensions (no cjxl equivalent — not compared)
 
@@ -124,9 +136,9 @@ metadata is present.
 as its own JPEG XL codestream, and shipped in a `jhgm` container box with
 ISO 21496-1 metadata. Requires the primary input to be encoded via the pixel
 path (not JPEG lossless transcode, not `--fast-lossless`). Companion flags
-`--gain-map-alternate-color-space`, `--gain-map-alternate-icc-profile`,
-`--gain-map-min`, `--gain-map-max`, `--base-hdr-headroom`,
-`--alternate-hdr-headroom` and `--gain-map-lossless` tune the gain map's
+`--gain-map-alternate-color-space`, `--gain_map_alternate_icc_profile`,
+`--gain_map_min`, `--gain_map_max`, `--base_hdr_headroom`,
+`--alternate_hdr_headroom` and `--gain-map-lossless` tune the gain map's
 metadata and encoding. cjxl has no such flag.
 
 Note: cjxl expresses color hints as `-x color_space=...` / `-x icc_pathname=...`;
@@ -198,21 +210,16 @@ hints are the main use case for it in cjxl.
   `--coding-transform xyb`, `--group_order scanline`, `--progressive_dc` off)
   are used as-is. Full tables in [docs/default-settings.md](<default-settings.md>).
 
-## `--fast-lossless` (jixel extension) accepts only metadata
+## `--fast-lossless` (jixel extension)
 
-jixel's `encode_fast_lossless` / `encode_fast_lossless_u16` take just pixels,
-dimensions, a color space, an alpha flag and an `FlMeta`. They have no
-distance, effort, progressive, patches, decoding-speed, tone-mapping, splines
-or thread parameters, so jixel-cli **rejects** those combinations rather than
-accepting a flag it would silently drop:
+The CLI passes the thread limit via `FlMeta` for every color preset. Small
+images can use fewer workers. A single 256 × 256 group runs on the calling
+thread. The summary omits the thread count.
 
-| Combination | Result |
+| Options | Fast lossless behavior |
 |---|---|
-| `--fast-lossless` + `-d` / `-q` / `--lossless` | error (redundant or contradictory) |
-| `--fast-lossless` + `-e`, `-m`, `-p`, `--patches`, `--faster_decoding`, `--intensity_target`, `--num_threads`, `--splines` | error: no such control on this encoder |
-| `--fast-lossless` + `--exif`, `--xmp`, `--gain-map` | error: no such control on this encoder |
-| `--fast-lossless` + `--arbiter`, `--coding-transform` | error: no lossy coding transform or perceptual metric on this encoder |
-| `--fast-lossless` + `--strip_alpha`, `--color-space`, `--icc-profile`, `--orientation` | supported (these map onto `FlMeta`) |
-
-Because that encoder is single-threaded, its summary line prints
-`Average speed: X MP/s.` without a thread count.
+| `--strip_alpha`, `--color-space`, `--icc-profile`, `--orientation`, `--num_threads` | supported |
+| `-d`, `-q`, `--lossless`, `-e`, `-m`, `-p`, `--patches`, `--splines`, `--dots` | rejected |
+| Nonzero `--faster_decoding` or `--intensity_target` | rejected |
+| `--exif`, `--xmp`, `--gain-map` | rejected by the CLI |
+| `--progressive_dc`, `--progressive_dc_levels`, non-default `--group_order`, `--arbiter` or `--coding-transform` | rejected |

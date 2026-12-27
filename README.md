@@ -18,19 +18,35 @@ jixel-cli [OPTIONS] INPUT [OUTPUT]
 jixel-cli.exe photo.png photo.jxl              # visually lossless (d=1.0)
 jixel-cli.exe photo.png photo.jxl -d 0         # mathematically lossless
 jixel-cli.exe photo.png photo.jxl -q 85        # JPEG-style quality
+jixel-cli.exe photo.jxl photo-new.jxl -d 0     # preserve decoded first-frame pixels
 jixel-cli.exe photo.jpg out.jxl                # automatic lossless JPEG transcode
+jixel-cli.exe photo.jpg out.jxl -j 0           # preserve decoded JPEG pixels
 jixel-cli.exe photo.jpg out.jxl -j 0 -d 1.5    # recompress JPEG pixels lossily
 jixel-cli.exe big.png out.jxl -e 9 --splines   # maximum density + splines
 jixel-cli.exe art.png out.jxl -m 1             # lossy modular arm
-jixel-cli.exe photo.png out.jxl --fast-lossless
+jixel-cli.exe photo.png out.jxl --fast-lossless --num_threads 4
 jixel-cli.exe icon.png out.jxl --strip_alpha 2 --num_threads 4
-jixel-cli.exe hdr.jpg out.jxl -e 9 --arbiter cvvdp   # CVVDP-tuned lossy encode
+jixel-cli.exe hdr.jpg out.jxl -j 0 -d 1 -e 9 --arbiter cvvdp
+jixel-cli.exe base.png out.jxl --gain-map gain.png --gain_map_min -1
 jixel-cli.exe wide.png out.jxl --coding-transform ycbcr
 jixel-cli.exe photo.png out.jxl --progressive_dc 1 --group_order center-first
 jixel-cli.exe photo.png out.jxl --progressive_dc 1 --progressive_dc_levels 2
 ```
 
-`OUTPUT` may be omitted (writes `INPUT.jxl`; cjxl requires it).
+Use a regular file for `OUTPUT` or `-` for stdout. Omitting `OUTPUT` changes
+the extension to `.jxl`, so `photo.png` becomes
+`photo.jxl`. **Choose a different output for JXL input.** The CLI rejects
+paths that point to the input file, including hard links. It replaces other
+existing outputs after writing and closing a temporary file in the destination
+directory. Other hard links keep their old contents. An output symlink is
+replaced at the link itself. Windows can block replacement if another program
+has the file open without delete sharing. In that case the old output remains.
+
+JPEG input defaults to lossless transcoding (`-j 1`), with reconstruction
+data enabled. Use `-j 0` to supply `--icc-profile`, `--orientation`,
+`--color-space` (even `srgb`), `--exif`, `--xmp` or `--gain-map`. This gives
+up original JPEG reconstruction. The decoded pixels are encoded losslessly
+unless you specify a positive distance or a quality below 100.
 
 ## Pipes (`-` for stdin/stdout)
 
@@ -57,9 +73,7 @@ only, not streaming encode/decode: there is no `--streaming_input/output`
 
 On Windows, piped stdin/stdout are binary-safe: Rust reads/writes them via
 the Win32 `ReadFile`/`WriteFile` APIs, not the C runtime stdio, so there is
-no text-mode CRLF translation to disable. (Verified on Windows on
-2026-12-09: the `run-tests.ps1` pipe cases passed in a 103/103 run on
-jixel 0.5.16; see the alignment doc.)
+no text-mode CRLF translation to disable.
 
 ## Options
 
@@ -86,7 +100,7 @@ jixel 0.5.16; see the alignment doc.)
 | `--quiet`, `-v/--verbose`, `-V/--version`, `-h/--help` | as in cjxl |
 
 Output format (`Encoding [VarDCT, d1.000, effort: 7]` /
-`Compressed to 493 bytes (0.321 bpp).`) and exit codes (0 ok, 1 error)
+`Compressed to 380 bytes (0.247 bpp).`) and exit codes (0 ok, 1 error)
 mirror cjxl.
 
 ### jixel-only extensions
@@ -130,12 +144,14 @@ distance, with `--fast-lossless`, and on the lossless-JPEG-transcode path. Like
 (jixel `Speed::Slow`), because the faster tiers do not run the decisions that
 consult the metric.
 
-`--fast-lossless` selects jixel's dedicated fast encoder, whose API takes only
-pixels, a color space, an alpha flag and `FlMeta`. It therefore **rejects**
-`-d`, `-q`, `--lossless`, `-e`, `-m`, `-p`, `--patches`, `--faster_decoding`,
-`--intensity_target`, `--num_threads`, `--splines`, `--arbiter` and
-`--coding-transform` instead of silently ignoring them; `--strip_alpha`,
-`--color-space`, `--icc-profile` and `--orientation` do apply.
+`--fast-lossless` encodes 8-bit and 16-bit integer images. It supports
+`--strip_alpha`, `--color-space`, `--icc-profile`, `--orientation` and
+`--num_threads`. Small images may use fewer workers than requested. Distance,
+quality, effort, lossy tuning, EXIF, XMP and gain maps are unavailable in
+this mode.
+
+Both `--num_threads -1` and `--num_threads=-1` select machine parallelism.
+The same two forms work for `--strip_alpha` and `--gain_map_min`.
 
 ## Further documentation
 

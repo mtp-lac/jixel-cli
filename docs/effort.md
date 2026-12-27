@@ -1,6 +1,6 @@
 # Effort / speed tiers
 
-cjxl's `--effort` is a 1–10 scale; jixel 0.5.x has **six** speed/density tiers,
+cjxl's `--effort` uses a 1–10 scale. jixel 0.6.0 has **six** speed/density tiers,
 each a strict superset of the tools of every faster one. `--effort` resolves
 onto all six:
 
@@ -13,64 +13,45 @@ onto all six:
 | 9 | `Slow` | every standard coding tool (`--splines`, `--dots`, `--learned-rate`, `--arbiter` engage here) |
 | 10 | `ExtraSlow` | all `Slow` tools plus exhaustive final ANS entropy search and wider quantization search |
 
-The mapping is **monotonic** (raising `--effort` never selects a faster, less
-thorough tier) and **default-preserving** (effort 7 stays on jixel's own
-`#[default]` `Speed::Fast`). It is monotonic in *search effort*, not in byte
-count: the encoder optimizes the perceptual metric, so `-e 10` can land a few
-bytes above `-e 9` on some images while searching strictly more.
+Higher effort never selects a faster tier. File size can rise or fall as the
+encoder changes its search. Effort 7 remains the default.
 
-## Effort is meaningful per encode mode
+## Effort by encode mode
 
-Whether `--effort` changes the output depends on which encoder path is running.
+These are output sizes in bytes for the repository fixtures with jixel 0.6.0
+on Windows x86-64. Each row uses `-e` with the indicated effort. The two
+lossless PNG columns add `-d 0`. The JPEG column uses the default transcode
+with reconstruction enabled.
 
-### Lossy pixel encoding (VarDCT; `-d > 0` / `-q < 100`)
+| Effort | Lossy `rgb.png` | Lossless `rgb.png` | Lossless `rgb16.png` | Transcode `rgb.jpg` |
+|---|---:|---:|---:|---:|
+| 1 | 726 | 2,527 | 848 | 1,130 |
+| 2–3 | 458 | 214 | 355 | 1,122 |
+| 4–7 | 380 | 266 | 732 | 1,049 |
+| 8 | 385 | 92 | 146 | 1,049 |
+| 9 | 362 | 92 | 150 | 949 |
+| 10 | 377 | 92 | 150 | 938 |
 
-All ten levels are meaningful, but only as six distinct outcomes: efforts inside
-one tier produce byte-identical files. Verified on `test-images/rgb.png` at
-`-d 1` (file size; distinct streams have distinct sizes/MD5s):
+### Pixel encoding
 
-| Effort | Tier | Output |
-|--------|------|--------|
-| 1 | UltraFast | 891 B |
-| 2–3 | Fastest | 589 B |
-| 4–7 | Fast | 493 B |
-| 8 | Medium | 461 B |
-| 9 | Slow | 399 B |
-| 10 | ExtraSlow | 411 B |
-
-Each slower tier runs strictly more search; results are not monotonic in size —
-`-e 10` landed above `-e 9` (411 vs 399 B) here while searching more.
-
-### Lossless pixel encoding (`-d 0` / `--lossless` / `-q 100`)
-
-Only the tiers that enable Modular (lossless) search tools matter:
-
-- **Effort 1–7 (UltraFast / Fastest / Fast): identical output.** None of these
-  tiers enable any modular search tool — the per-tier gate table has no modular
-  entry before `Medium` — so `-e 1`, `-e 3`, `-e 7` etc. produce byte-identical
-  files. Verified on `test-images/rgb.png` (2608 B for every effort 1–7) and
-  `test-images/rgb16.png` (2055 B for every effort 1–7).
-- **Effort 8 (`Medium`): first modular searches engage** — predictor / RCT /
-  weighted-predictor search, learned trees, local/global palettes, and ring-hash
-  LZ77 with refined entropy.
-- **Effort 9 (`Slow`): adds deeper/denser tree learning** (rank-deep, dense and
-  full sampling, dual group layout, context v1) plus the lossy-only additions.
-- **Effort 10 (`ExtraSlow`): adds exhaustive LZ77 entropy pricing and priced LZ
-  parses** (`lz_exhaustive_entropy`, `lz_priced_search`) plus the lossy closed loops.
-- Distinct tier ≠ always distinct bytes: the extra searches can converge. On the
-  two test PNGs `-e 8` and `-e 9` produced the same stream (98 B and 160 B
-  respectively), while `-e 10` differed again. On harder/synthetic content the
-  tiers diverge more often.
+The lossy encoder searches for coding choices at the requested distance.
+For example, `-e 10` produced a larger file than `-e 9` on `rgb.png`.
+Lossless effort changes the Modular search while preserving decoded pixels.
+Different tiers can converge on the same output.
 
 ### JPEG lossless transcode (default for JPEG input, `--lossless_jpeg=1`)
 
-`--effort` is ignored: this path uses `JpegTranscodeConfig` at its own default
-speed and never reads the CLI effort. Verified: `test-images/rgb.jpg` with
-`-e 1` and `-e 10` produces byte-identical files.
+The same effort mapping controls JPEG entropy coding. Efforts 9 and 10 try
+additional context models. Effort preserves the JPEG coefficients and does
+not change whether reconstruction data is requested.
+
+Use `-j 0` to encode decoded JPEG pixels without original JPEG reconstruction.
+This defaults to lossless pixel encoding. For lossy tuning, also set a positive
+distance or a quality below 100, as in `-j 0 -d 1 -e 9 --arbiter cvvdp`.
 
 ### `--fast-lossless`
 
-Has no effort control at all; `-e` is rejected rather than silently ignored.
+This encoder rejects `-e`. Use `--num_threads` to limit its workers.
 
 ## Features: auto-enabled at high effort vs. respected only via arguments
 
@@ -92,4 +73,4 @@ Features that are implied by effort alone are **internal** search tools, not CLI
 switches, e.g. `full_threads` (full thread budget on small images, `Fast`+ —
 parallelisation only, never output bytes), `quant_refine`, `rectangles`,
 `aq_closed_loop` / `dct128_loop` / `layout_loop` (`ExtraSlow`), and the modular
-search set listed above for lossless.
+search tools used for lossless images.

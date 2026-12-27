@@ -9,15 +9,15 @@
 mod cli;
 
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use image::DynamicImage;
 use jixel::{
-    EncodeConfig, FlMeta, GainMap, GainMapFloats, IsoGainMap, JpegTranscodeConfig,
-    Orientation, distance_from_quality, encode_jpeg_lossless_with_config,
+    EncodeConfig, FlMeta, GainMap, GainMapFloats, IsoGainMap, JpegTranscodeConfig, Orientation,
+    distance_from_quality, encode_jpeg_lossless_with_config,
 };
 use jxl_oxide::integration::JxlDecoder;
 
@@ -67,10 +67,12 @@ fn resolve_coding(args: &Args, file_bytes: &[u8]) -> Result<Coding> {
         );
     }
 
-    // jixel's fast-lossless encoder takes only color metadata + an alpha flag
-    // (`encode_fast_lossless`/`encode_fast_lossless_u16`): it has no distance,
-    // effort, progressive, patches, decoding-speed, tone-mapping or thread
-    // controls. Reject those combinations instead of silently dropping them.
+    let pixel_metadata = [
+        (args.exif.is_some(), "--exif"),
+        (args.xmp.is_some(), "--xmp"),
+        (args.gain_map.is_some(), "--gain-map"),
+    ];
+    // Keep unsupported controls out of the separate fast-lossless path.
     if args.fast_lossless {
         if args.distance.is_some() || args.quality.is_some() || args.lossless {
             bail!("--fast-lossless cannot be combined with --distance, --quality or --lossless.");
@@ -84,21 +86,20 @@ fn resolve_coding(args: &Args, file_bytes: &[u8]) -> Result<Coding> {
             (args.intensity_target > 0.0, "--intensity_target"),
             (args.effort.is_some(), "--effort"),
             (args.modular.is_some(), "--modular"),
-            (args.num_threads.is_some(), "--num_threads"),
-            (args.exif.is_some(), "--exif"),
-            (args.xmp.is_some(), "--xmp"),
-            (args.gain_map.is_some(), "--gain-map"),
             (!args.arbiter_is_default(), "--arbiter"),
             (!args.coding_transform_is_default(), "--coding-transform"),
             (args.progressive_dc.is_some(), "--progressive_dc"),
-            (args.progressive_dc_levels.is_some(), "--progressive_dc_levels"),
+            (
+                args.progressive_dc_levels.is_some(),
+                "--progressive_dc_levels",
+            ),
             (!args.group_order_is_default(), "--group_order"),
-        ] {
+        ]
+        .into_iter()
+        .chain(pixel_metadata)
+        {
             if is_set {
-                bail!(
-                    "{flag} is not supported with --fast-lossless: jixel's fast-lossless \
-                     encoder accepts only color metadata and an alpha channel."
-                );
+                bail!("{flag} is not supported with --fast-lossless.");
             }
         }
     }
@@ -111,12 +112,29 @@ fn resolve_coding(args: &Args, file_bytes: &[u8]) -> Result<Coding> {
     let is_gif = file_bytes.starts_with(b"GIF87a") || file_bytes.starts_with(b"GIF89a");
 
     // cjxl: --lossless_jpeg defaults to 1 for JPEG input, forced to 0 otherwise.
-    let mut lossless_jpeg = args.lossless_jpeg.map(|v| v == 1).unwrap_or(is_jpeg);
-    if !is_jpeg {
-        lossless_jpeg = false;
+    let lossless_jpeg = is_jpeg && args.lossless_jpeg != Some(0);
+    if args.fast_lossless && lossless_jpeg {
+        bail!(
+            "--fast-lossless requires -j 0 for JPEG input. This disables original JPEG reconstruction."
+        );
     }
-    if args.fast_lossless && is_jpeg && !args.lossless_jpeg.is_some_and(|v| v == 0) {
-        bail!("--fast-lossless does not apply to JPEG transcoding; pass --lossless_jpeg=0.");
+
+    if lossless_jpeg {
+        for (is_set, flag) in [
+            (args.icc_profile.is_some(), "--icc-profile"),
+            (args.orientation.is_some(), "--orientation"),
+            (args.color_space.is_some(), "--color-space"),
+        ]
+        .into_iter()
+        .chain(pixel_metadata)
+        {
+            if is_set {
+                bail!(
+                    "{flag} is not supported during JPEG transcoding. Use -j 0 to encode \
+                     pixels instead. This disables original JPEG reconstruction."
+                );
+            }
+        }
     }
 
     // cjxl SetDistanceFromFlags, with quality == 100 mapped to 0.0 (lossless).
@@ -139,7 +157,8 @@ fn resolve_coding(args: &Args, file_bytes: &[u8]) -> Result<Coding> {
     if lossless_jpeg && distance != 0.0 {
         bail!(
             "Must not set non-zero distance in combination with --lossless_jpeg=1, \
-             which is set by default.\nSet --lossless_jpeg=0 to recompress the JPEG as pixels."
+             the JPEG default.\nUse -j 0 to encode pixels at the requested quality. \
+             This disables original JPEG reconstruction."
         );
     }
 
@@ -158,8 +177,8 @@ fn resolve_coding(args: &Args, file_bytes: &[u8]) -> Result<Coding> {
             bail!(
                 "--arbiter, --coding-transform, --progressive_dc, \
                  --progressive_dc_levels and --group_order do not apply to lossless \
-                 JPEG transcoding; pass --lossless_jpeg=0 to recompress the JPEG as \
-                 lossy pixels."
+                 JPEG transcoding. Use -j 0 -d 1 for lossy pixels, or -j 0 with \
+                 quality below 100. This disables original JPEG reconstruction."
             );
         }
         if distance == 0.0 {
@@ -180,7 +199,7 @@ fn resolve_coding(args: &Args, file_bytes: &[u8]) -> Result<Coding> {
 }
 
 /// A `-` positional means stdin/stdout (pipe support, issue #2).
-fn is_dash(path: &PathBuf) -> bool {
+fn is_dash(path: &Path) -> bool {
     path.as_os_str() == "-"
 }
 
@@ -232,8 +251,7 @@ fn input_display(args: &Args) -> String {
 ///
 /// Note on Windows: Rust's `std::io::Stdin` reads via the Win32 `ReadFile`
 /// API, not the C runtime stdio, so there is no CRT text-mode CRLF
-/// translation to disable — piped stdin is already binary. (Verified on
-/// Windows: `run-tests.ps1` pipe cases, 103/103 on 2026-12-09.)
+/// translation to disable. Piped stdin is already binary.
 fn read_input(args: &Args) -> Result<Vec<u8>> {
     if is_dash(&args.input) {
         let mut buf = Vec::new();
@@ -277,8 +295,7 @@ fn load_image(bytes: &[u8], context: &str) -> Result<DynamicImage> {
 ///
 /// Note on Windows: Rust's `std::io::Stdout` writes via the Win32
 /// `WriteFile` API, not the C runtime stdio, so there is no CRT text-mode
-/// CRLF translation to disable — piped stdout is already binary. (Verified
-/// on Windows: `run-tests.ps1` pipe cases, 103/103 on 2026-12-09.)
+/// CRLF translation to disable. Piped stdout is already binary.
 fn write_output(target: &OutputTarget, bytes: &[u8]) -> Result<()> {
     match target {
         OutputTarget::Stdout => {
@@ -289,15 +306,70 @@ fn write_output(target: &OutputTarget, bytes: &[u8]) -> Result<()> {
             lock.flush().context("Could not flush stdout")?;
             Ok(())
         }
-        OutputTarget::File(p) => std::fs::write(p, bytes)
-            .with_context(|| format!("Could not write jxl file: {}", p.display())),
+        OutputTarget::File(path) => {
+            let parent = path.parent().unwrap_or(Path::new("."));
+            let mut staged = tempfile::NamedTempFile::new_in(parent)
+                .with_context(|| format!("Could not stage output: {}", path.display()))?;
+            staged
+                .write_all(bytes)
+                .and_then(|()| staged.flush())
+                .with_context(|| format!("Could not write jxl file: {}", path.display()))?;
+            // Close before replacement. TempPath cleans up on any rename error.
+            staged
+                .into_temp_path()
+                .persist(path)
+                .map_err(|e| e.error)
+                .with_context(|| format!("Could not replace output: {}", path.display()))
+        }
     }
+}
+
+fn check_output(input: &Path, target: &OutputTarget) -> Result<()> {
+    let OutputTarget::File(output) = target else {
+        return Ok(());
+    };
+    // Never open a FIFO for comparison or replace a device with a staged file.
+    let destination = match std::fs::metadata(output) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        result => result.with_context(|| format!("Checking output: {}", output.display()))?,
+    };
+    if !destination.is_file() {
+        bail!(
+            "Output '{}' must be a regular file. Use '-' for stdout.",
+            output.display()
+        );
+    }
+    if is_dash(input) {
+        return Ok(());
+    }
+    if !std::fs::metadata(input)
+        .with_context(|| format!("Checking input: {}", input.display()))?
+        .is_file()
+    {
+        return Ok(());
+    }
+    if same_file::is_same_file(input, output).with_context(|| {
+        format!(
+            "Comparing input '{}' and output '{}'",
+            input.display(),
+            output.display()
+        )
+    })? {
+        let stem = input.file_stem().unwrap_or_default().to_string_lossy();
+        bail!(
+            "Input '{}' and output '{}' are the same file. Choose a different output, e.g. {stem}-new.jxl.",
+            input.display(),
+            output.display()
+        );
+    }
+    Ok(())
 }
 
 fn run(args: &Args) -> Result<()> {
     let start = Instant::now();
 
     let out_target = resolve_output(args)?;
+    check_output(&args.input, &out_target)?;
     let file_bytes = read_input(args)?;
     let coding = resolve_coding(args, &file_bytes)?;
 
@@ -307,17 +379,6 @@ fn run(args: &Args) -> Result<()> {
 
     // ---- cjxl JPEG lossless transcode path ----
     if coding.lossless_jpeg {
-        if args.gain_map.is_some()
-            || args.exif.is_some()
-            || args.xmp.is_some()
-            || args.gain_map_alternate_color_space.is_some()
-            || args.gain_map_alternate_icc_profile.is_some()
-        {
-            bail!(
-                "Gain map, EXIF and XMP metadata are not supported with JPEG \
-                 lossless transcoding; use --lossless_jpeg=0 to encode pixels."
-            );
-        }
         if args.lossless_jpeg.is_none() && !args.quiet {
             eprintln!(
                 "Note: Implicit-default for JPEG is lossless-transcoding. \
@@ -330,9 +391,7 @@ fn run(args: &Args) -> Result<()> {
                 args.effort()
             );
         }
-        let tcfg = JpegTranscodeConfig::default()
-            .with_jpeg_reconstruction(args.allow_jpeg_reconstruction == 1)
-            .with_num_threads(args.thread_count());
+        let tcfg = jpeg_config(args);
         let jxl_bytes = encode_jpeg_lossless_with_config(&file_bytes, &tcfg)
             .context("JPEG transcode failed")?;
         write_output(&out_target, &jxl_bytes)?;
@@ -356,6 +415,7 @@ fn run(args: &Args) -> Result<()> {
             file_bytes.len()
         );
     }
+    drop(file_bytes);
 
     // Alpha stripping per cjxl --strip_alpha semantics.
     let strip = match args.strip_alpha {
@@ -368,7 +428,6 @@ fn run(args: &Args) -> Result<()> {
 
     let jxl_bytes = if args.fast_lossless {
         if !args.quiet {
-            // No effort/thread knobs exist on this encoder; do not imply any.
             eprintln!("Encoding [Modular, lossless, fast-lossless]");
         }
         let meta = fl_meta(args)?;
@@ -395,7 +454,9 @@ fn run(args: &Args) -> Result<()> {
             && !args.lossless
             && !args.quiet
         {
-            eprintln!("WARNING: splines, dots and lossy modular arms take effect at effort 9 or 10.");
+            eprintln!(
+                "WARNING: splines, dots and lossy modular arms take effect at effort 9 or 10."
+            );
         }
         let config = encode_config(args, &coding)?;
         encode_image_dynamic(&img, &config, strip)
@@ -415,6 +476,13 @@ fn run(args: &Args) -> Result<()> {
     Ok(())
 }
 
+fn jpeg_config(args: &Args) -> JpegTranscodeConfig {
+    JpegTranscodeConfig::default()
+        .with_speed(args.speed())
+        .with_jpeg_reconstruction(args.allow_jpeg_reconstruction == 1)
+        .with_num_threads(args.thread_count())
+}
+
 fn encode_config(args: &Args, coding: &Coding) -> Result<EncodeConfig> {
     let mut config = EncodeConfig::default()
         .with_lossless(coding.lossless)
@@ -425,7 +493,7 @@ fn encode_config(args: &Args, coding: &Coding) -> Result<EncodeConfig> {
         .with_splines(args.splines)
         .with_dots(args.dots_enabled())
         .with_learned_rate(args.learned_rate_enabled())
-        .with_color_encoding(args.color_space.to_color_encoding());
+        .with_color_encoding(args.color_space().to_color_encoding());
     if !coding.lossless {
         config = config
             .with_distance(coding.distance)
@@ -480,6 +548,7 @@ fn build_gain_map(args: &Args, gm_path: &PathBuf) -> Result<GainMap> {
         &gm_bytes,
         &format!("Failed to load gain map image: {}", gm_path.display()),
     )?;
+    drop(gm_bytes);
 
     let (width, height) = (gm_img.width() as usize, gm_img.height() as usize);
 
@@ -501,7 +570,7 @@ fn build_gain_map(args: &Args, gm_path: &PathBuf) -> Result<GainMap> {
     let alternate_icc_profile = args
         .gain_map_alternate_icc_profile
         .as_ref()
-        .map(|p| std::fs::read(p))
+        .map(std::fs::read)
         .transpose()
         .with_context(|| {
             args.gain_map_alternate_icc_profile
@@ -512,16 +581,12 @@ fn build_gain_map(args: &Args, gm_path: &PathBuf) -> Result<GainMap> {
 
     // Dispatch on the gain map's pixel format.
     let gain_map = match &gm_img {
-        DynamicImage::ImageRgb8(buf) => {
-            GainMap::rgb8(buf.as_raw().to_vec(), width, height, iso)
-        }
+        DynamicImage::ImageRgb8(buf) => GainMap::rgb8(buf.as_raw().to_vec(), width, height, iso),
         DynamicImage::ImageRgba8(buf) => {
             let rgb = drop_alpha(buf.as_raw());
             GainMap::rgb8(rgb, width, height, iso)
         }
-        DynamicImage::ImageLuma8(buf) => {
-            GainMap::gray8(buf.as_raw().to_vec(), width, height, iso)
-        }
+        DynamicImage::ImageLuma8(buf) => GainMap::gray8(buf.as_raw().to_vec(), width, height, iso),
         DynamicImage::ImageLumaA8(buf) => {
             let luma: Vec<u8> = buf
                 .as_raw()
@@ -837,8 +902,7 @@ fn drop_alpha<T: Copy>(input: &[T]) -> Vec<T> {
 }
 
 /// cjxl-style summary line. `pixels == 0` skips the bpp/speed stats (transcode);
-/// `threads == None` omits the thread line (the fast-lossless encoder is
-/// single-threaded, so reporting a worker count would be misleading).
+/// Omit the fast-lossless worker count since small images can use fewer workers.
 fn print_compressed(
     bytes: &[u8],
     pixels: usize,
@@ -864,7 +928,10 @@ fn print_compressed(
 }
 
 fn fl_meta(args: &Args) -> Result<FlMeta> {
-    let mut meta = args.color_space.to_fl_meta();
+    let mut meta = args
+        .color_space()
+        .to_fl_meta()
+        .with_num_threads(args.thread_count());
     if let Some(path) = &args.icc_profile {
         meta.icc = Some(
             std::fs::read(path)
@@ -887,10 +954,99 @@ mod tests {
     }
 
     #[test]
+    fn signed_values_accept_both_syntaxes_with_the_same_bounds() {
+        for (flag, good, bad) in [
+            ("--num_threads", &["-1", "0", "4"][..], &["-2", "1.5"][..]),
+            ("--strip_alpha", &["-1", "0", "2"], &["-2", "3"]),
+            (
+                "--gain_map_min",
+                &["-1", "-1.5", "-64", "0"],
+                &["-65", "0.1", "NaN", "-inf"],
+            ),
+        ] {
+            for value in good.iter().chain(bad) {
+                let joined = format!("{flag}={value}");
+                for form in [&[flag, *value][..], &[&joined]] {
+                    let parsed = Args::try_parse_from(
+                        ["jixel-cli", "in.png"]
+                            .into_iter()
+                            .chain(form.iter().copied()),
+                    );
+                    assert_eq!(parsed.is_ok(), good.contains(value), "{form:?}");
+                }
+            }
+            assert!(Args::try_parse_from(["jixel-cli", "in.png", flag, "--quiet"]).is_err());
+        }
+    }
+
+    #[test]
+    fn jpeg_effort_selects_entropy_search_speed() {
+        use jixel::Speed;
+        let default = jpeg_config(&parse(&["jixel-cli", "in.jpg"]));
+        assert_eq!(default.speed, Speed::Fast);
+        assert!(default.jpeg_reconstruction);
+        for (effort, speed) in [
+            ("1", Speed::UltraFast),
+            ("7", Speed::Fast),
+            ("9", Speed::Slow),
+            ("10", Speed::ExtraSlow),
+        ] {
+            let args = parse(&[
+                "jixel-cli",
+                "in.jpg",
+                "-e",
+                effort,
+                "--num_threads",
+                "4",
+                "--allow_jpeg_reconstruction",
+                "0",
+            ]);
+            let config = jpeg_config(&args);
+            assert_eq!(config.speed, speed);
+            assert_eq!(config.num_threads, 4);
+            assert!(!config.jpeg_reconstruction);
+        }
+    }
+
+    #[test]
+    fn fast_lossless_thread_limits_apply_to_every_color_preset() {
+        let available = std::thread::available_parallelism().map_or(1, |n| n.get());
+        for preset in [
+            "srgb",
+            "srgb-linear",
+            "display-p3",
+            "bt2020-pq",
+            "bt2020-hlg",
+        ] {
+            for (value, expected) in [
+                (None, available),
+                (Some("-1"), available),
+                (Some("0"), 1),
+                (Some("1"), 1),
+                (Some("4"), 4),
+            ] {
+                let mut argv = vec![
+                    "jixel-cli",
+                    "rgb.png",
+                    "--fast-lossless",
+                    "--color-space",
+                    preset,
+                ];
+                if let Some(value) = value {
+                    argv.extend(["--num_threads", value]);
+                }
+                let args = parse(&argv);
+                assert_eq!(fl_meta(&args).unwrap().num_threads, expected);
+                assert!(resolve_coding(&args, b"").is_ok());
+            }
+        }
+    }
+
+    #[test]
     fn output_defaults_to_input_jxl() {
         let args = parse(&["jixel-cli", "photo.png"]);
         assert!(
-            matches!(resolve_output(&args), Ok(OutputTarget::File(p)) if p == PathBuf::from("photo.jxl"))
+            matches!(resolve_output(&args), Ok(OutputTarget::File(p)) if p == Path::new("photo.jxl"))
         );
     }
 
@@ -904,7 +1060,7 @@ mod tests {
     fn dash_input_with_file_output() {
         let args = parse(&["jixel-cli", "-", "out.jxl"]);
         assert!(
-            matches!(resolve_output(&args), Ok(OutputTarget::File(p)) if p == PathBuf::from("out.jxl"))
+            matches!(resolve_output(&args), Ok(OutputTarget::File(p)) if p == Path::new("out.jxl"))
         );
     }
 

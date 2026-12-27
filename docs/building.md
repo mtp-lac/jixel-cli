@@ -56,17 +56,22 @@ cargo build --release        # -> target\release\jixel-cli.exe
 .\build.ps1 -Test
 ```
 
-Test rig:
+Run `cargo test` for the Rust regressions. On Windows this covers file
+identity and replacement failures, signed arguments, JPEG reconstruction,
+metadata validation and multigroup fast-lossless round trips.
+
+Build the CLI and verifier together so both decode JPEG pixels with the
+same dependencies. The matrix clears `test-output/*.jxl` in its working
+copy. The checked-in fixtures are sufficient for these tests.
 
 ```powershell
-.\gen-test-images.ps1                        # 8-bit PNG/JPEG fixtures
-cargo run --release --example gen16          # 16-bit/float fixtures
+cargo build --release --bins --example verify
 .\run-tests.ps1                              # 107-case cjxl-syntax matrix
-cargo run --release --example verify         # 59 decode checks (jxl-oxide)
+.\target\release\examples\verify.exe         # 59 decode checks (jxl-oxide)
 ```
 
 `verify` decodes every output with **jxl-oxide** (independent pure-Rust
 decoder, also the JXL input decoder): 22 lossless streams must round-trip
 **bit-exact** (including 32-bit float RGB and RGBA, every effort tier, and
-JXL input), lossy streams must decode with sane PSNR. Last run: **107/107
-encode cases, 59/59 verification cases**.
+JXL input), lossy streams must decode with sane PSNR. The Windows run passed
+**30/30 Rust tests, 107/107 CLI cases and 59/59 verification cases**.
