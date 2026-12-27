@@ -1,6 +1,6 @@
 [package]
 name = "jixel-cli"
-version = "0.5.17"
+version = "0.6.0"
 edition = "2024"
 description = "CLI adapter for jixel JPEG XL encoder"
 license = "BSD-3-Clause OR Apache-2.0"
@@ -11,7 +11,7 @@ categories = ["command-line-utilities", "encoding"]
 rust-version = "1.94"
 
 [dependencies]
-jixel = { version = "=0.5.17", features = ["avx", "sse", "splines"] }
+jixel = { version = "=0.6.0", features = ["avx", "sse", "splines"] }
 image = "0.25"
 jxl-oxide = { version = "0.12.6", features = ["image"] }
 clap = { version = "4.5", features = ["derive"] }
