@@ -16,7 +16,7 @@ CLI version. Both `--version` and the encoding banner use this package version.
 To update both versions together (Python 3.11+):
 
 ```powershell
-python .github/scripts/version.py --sync 0.5.9
+python .github/scripts/version.py --sync 0.6.1
 python .github/scripts/version.py                # checks alignment
 ```
 

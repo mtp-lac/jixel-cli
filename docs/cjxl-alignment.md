@@ -2,7 +2,7 @@
 
 Review of `jixel-cli` against **libjxl's `cjxl`** (main branch,
 `tools/cjxl_main.cc`), 2026-10. Goal: same invocation syntax and flag
-semantics for everything the jixel 0.6.0 public API can express. jixel-only
+semantics for everything the jixel 0.6.1 public API can express. jixel-only
 extensions are listed separately; flags jixel cannot implement are *not*
 silently accepted.
 
@@ -55,7 +55,7 @@ bare `-` and empty stdin. The Rust integration test closes the stdout reader
 before supplying stdin, so a broken pipe reliably exercises the write error
 and exit code 1.
 When capturing stdout in PowerShell, use `cmd /c "... > out.jxl"` — PowerShell
-`>` re-encodes binary output.
+redirection behavior varies by version; the `cmd /c` form handles binary data.
 
 ### Reporting extensions
 
@@ -131,7 +131,7 @@ requires the XYB `--coding-transform`. cjxl exposes no metric selector
 are coded in (jixel `EncodeConfig::with_coding_transform`; default `xyb`).
 cjxl has no equivalent switch - libjxl always codes VarDCT in XYB.
 
-Both flags are **lossy-only** and are rejected rather than ignored when they
+Non-default values of both flags are **lossy-only** and are rejected when they
 cannot take effect: with `--lossless` / `-d 0` / `-q 100`, with
 `--fast-lossless`, and on the lossless-JPEG-transcode path. `--arbiter` also
 only changes the output at effort 9-10 (`Speed::Slow`), matching
@@ -144,9 +144,7 @@ the lossy VarDCT progressive DC frame. `--progressive_dc_levels <LEVELS>`
 level halves the preview resolution); unset squeezes to an 8x8 preview, and it
 requires `--progressive_dc=1`. `--group_order <scanline|center-first|diagonals>`
 (jixel 0.4.2 `GroupOrder`) selects the codestream order of the lossy VarDCT
-groups. All three are **lossy-only**: like `--arbiter` / `--coding-transform`
-they are rejected rather than ignored at lossless, with `--fast-lossless`, and on
-the lossless-JPEG-transcode path.
+groups. Enabling progressive DC, setting its levels or choosing a non-default group order requires lossy pixel encoding. Explicit --progressive_dc 0 is accepted for lossless pixels and JPEG transcoding; fast lossless rejects the option even when set to 0. The default group order is accepted in all modes.
 
 `--exif <FILE>` and `--xmp <FILE>` embed raw EXIF/TIFF and XMP payloads in
 `Exif` / `xml ` container boxes on both pixel paths. Use TIFF bytes without

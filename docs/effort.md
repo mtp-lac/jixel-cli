@@ -1,6 +1,6 @@
 # Effort / speed tiers
 
-cjxl's `--effort` uses a 1–10 scale. jixel 0.6.0 has **six** speed/density tiers,
+cjxl's `--effort` uses a 1–10 scale. jixel 0.6.1 has **six** speed/density tiers,
 each a strict superset of the tools of every faster one. `--effort` resolves
 onto all six:
 
@@ -53,7 +53,7 @@ distance or a quality below 100, as in `-j 0 -d 1 -e 9 --arbiter cvvdp`.
 
 This encoder rejects `-e`. Use `--num_threads` to limit its workers.
 
-## Features: auto-enabled at high effort vs. respected only via arguments
+## Feature defaults and effort requirements
 
 Raising `--effort` does **not** silently switch on any user-facing feature. The
 Slow+ tier (effort 9–10) changes *when already-configured tools run*, not whether
