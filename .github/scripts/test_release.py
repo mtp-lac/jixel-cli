@@ -1,16 +1,113 @@
 import os
+from fnmatch import fnmatch
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import tempfile
+import tarfile
 from types import SimpleNamespace
 import unittest
+import zipfile
 
 import yaml
 
 
 WORKFLOW = Path(__file__).resolve().parents[1] / "workflows" / "release.yml"
+
+
+class ReleaseBuildTests(unittest.TestCase):
+    def setUp(self):
+        self.jobs = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))["jobs"]
+        self.build = self.jobs["build"]
+        self.platforms = self.build["strategy"]["matrix"]["include"]
+
+    def test_native_windows_and_linux_builds_gate_the_release(self):
+        self.assertEqual(
+            {(p["platform"], p["target"]) for p in self.platforms},
+            {("windows-x86_64", "x86_64-pc-windows-msvc"),
+             ("linux-x86_64", "x86_64-unknown-linux-gnu")},
+        )
+        self.assertEqual(self.build["runs-on"], "${{ matrix.os }}")
+        self.assertEqual(self.build["defaults"]["run"]["shell"], "pwsh")
+        self.assertIn("build", self.jobs["release"]["needs"])
+        for platform in self.platforms:
+            with self.subTest(platform=platform["platform"]):
+                expected_os = "windows-" if platform["platform"].startswith("windows-") else "ubuntu-"
+                self.assertTrue(platform["os"].startswith(expected_os))
+
+    def run_packaging(self, directory, platform, channel):
+        step = next(s for s in self.build["steps"] if s.get("name") == "Package executable")
+        # Exercise each platform branch even when these checks run on one OS.
+        script = step["run"].replace("$IsWindows", "$true" if platform.startswith("windows-") else "$false")
+        return subprocess.run(
+            ["pwsh", "-NoProfile", "-NonInteractive", "-Command",
+             "$ErrorActionPreference = 'Stop'\n" + script],
+            cwd=directory, capture_output=True, text=True, timeout=30,
+            env={**os.environ, "VERSION": "0.6.0", "CHANNEL": channel, "PLATFORM": platform},
+        )
+
+    def test_stable_and_nightly_archives_reach_the_release(self):
+        upload = next(s["with"] for s in self.build["steps"]
+                      if s.get("uses", "").startswith("actions/upload-artifact@"))
+        download = next(s["with"] for s in self.jobs["release"]["steps"]
+                        if s.get("uses", "").startswith("actions/download-artifact@"))
+        publish = next(s["with"] for s in self.jobs["release"]["steps"]
+                       if s.get("uses", "").startswith("softprops/action-gh-release@"))
+        self.assertTrue(download["merge-multiple"])
+        self.assertNotIn("name", download)
+        self.assertEqual(upload["if-no-files-found"], "error")
+        artifact_names = set()
+        for platform in self.platforms:
+            name = platform["platform"]
+            artifact_name = upload["name"].replace("${{ matrix.platform }}", name)
+            self.assertNotIn(artifact_name, artifact_names)
+            artifact_names.add(artifact_name)
+            self.assertTrue(fnmatch(artifact_name, download["pattern"]))
+            for channel in ("stable", "nightly"):
+                with self.subTest(platform=name, channel=channel), tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    binary = root / "target" / "release" / platform["executable"]
+                    binary.parent.mkdir(parents=True)
+                    binary.write_bytes(b"synthetic CLI binary\n")
+                    binary.chmod(0o755)
+                    result = self.run_packaging(root, name, channel)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    suffix = "-nightly" if channel == "nightly" else ""
+                    extension = "zip" if name.startswith("windows-") else "tar.gz"
+                    archive = root / f"jixel-cli-jxl-0.6.0{suffix}-{name}.{extension}"
+                    self.assertTrue(archive.is_file(), list(root.iterdir()))
+                    self.assertTrue(fnmatch(archive.name, upload["path"].replace("${{ matrix.platform }}", name)))
+                    self.assertTrue(any(fnmatch(f"./release/{archive.name}", pattern)
+                                        for pattern in publish["files"].splitlines()))
+                    if extension == "zip":
+                        with zipfile.ZipFile(archive) as package:
+                            self.assertEqual(package.namelist(), [binary.name])
+                            self.assertEqual(package.read(binary.name), binary.read_bytes())
+                    else:
+                        with tarfile.open(archive) as package:
+                            self.assertEqual(package.getnames(), [binary.name])
+                            self.assertEqual(package.extractfile(binary.name).read(), binary.read_bytes())
+                            if os.name != "nt":
+                                self.assertEqual(package.getmember(binary.name).mode & 0o111, 0o111)
+
+    def test_packaging_rejects_a_missing_binary(self):
+        for platform in self.platforms:
+            with self.subTest(platform=platform["platform"]), tempfile.TemporaryDirectory() as directory:
+                result = self.run_packaging(directory, platform["platform"], "stable")
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_validation_uses_a_single_build_per_platform(self):
+        pr_jobs = yaml.safe_load(WORKFLOW.with_name("test.yml").read_text(encoding="utf-8"))["jobs"]
+        for name, job in (("Release", self.build), ("Tests", pr_jobs["test"])):
+            with self.subTest(workflow=name):
+                scripts = "\n".join(step.get("run", "") for step in job["steps"])
+                compiles = re.findall(r"(?m)^\s*cargo (?:build|test|run)\b[^\n]*", scripts)
+                self.assertEqual(len(compiles), 1, compiles)
+                self.assertIn("cargo build --release --bins --tests --example verify", compiles[0])
+                self.assertIn("--message-format=json-render-diagnostics", compiles[0])
+                self.assertIn(".github/scripts/run-rust-tests.ps1", scripts)
+                self.assertIn("./target/release/examples/verify$extension", scripts)
 
 
 class PublishCrateTests(unittest.TestCase):

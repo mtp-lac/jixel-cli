@@ -1,7 +1,10 @@
 # Requirements
 
-- **Rust 1.94+**, `x86_64-pc-windows-msvc` toolchain
-- **Visual Studio Build Tools** (C++ workload) for the MSVC linker
+- **Rust 1.94+**
+- Windows: `x86_64-pc-windows-msvc` toolchain and **Visual Studio Build Tools**
+  (C++ workload) for the MSVC linker
+- Linux: a native Rust toolchain and a C linker (for example, `build-essential`
+  on Ubuntu/Debian)
 - Network on first build (crates.io)
 
 ## Versioning & releases
@@ -19,14 +22,34 @@ python .github/scripts/version.py                # checks alignment
 
 Stable releases run only when you manually select `stable` in the Release workflow.
 The workflow checks the latest upstream stable release, syncs
-both versions, and publishes `vX.Y.Z` with a
-`jixel-cli-jxl-X.Y.Z-windows-x86_64.zip` asset. It also builds the current `main`
-daily at 00:30 UTC as the rolling `nightly` prerelease, with a
-`jixel-cli-jxl-X.Y.Z-nightly-windows-x86_64.zip` asset. Nightly refers to the
+both versions, and publishes `vX.Y.Z` with these assets:
+
+| Platform | Stable asset |
+| --- | --- |
+| Windows x86-64 | `jixel-cli-jxl-X.Y.Z-windows-x86_64.zip` |
+| Linux x86-64 | `jixel-cli-jxl-X.Y.Z-linux-x86_64.tar.gz` |
+
+Linux assets use `x86_64-unknown-linux-gnu`, built on Ubuntu 24.04. The tarball
+contains the executable `jixel-cli` with its executable permissions preserved.
+Build from source on distributions with an older glibc or a different libc.
+
+The workflow also builds the current `main` daily at 00:30 UTC as the rolling
+`nightly` prerelease. Nightly asset names add `-nightly` after `X.Y.Z`, for
+example `jixel-cli-jxl-X.Y.Z-nightly-linux-x86_64.tar.gz`. Nightly refers to the
 CLI snapshot; it uses the same pinned crates.io library as the stable build.
 Its release notes record the source commit, and its binary reports `X.Y.Z`.
 Both channels can be selected manually using the workflow's `channel` input.
-Each release verifies the manifest, resolved library, and binary versions.
+Each platform verifies the manifest, resolved library, and binary versions,
+runs the Rust regressions and encode/decode matrix, and packages its executable.
+Both builds must succeed before the release is published.
+Each platform uses one Cargo invocation to build the release CLI, the verifier,
+and the Rust test executables. Later steps run the existing binaries directly;
+Cargo's JSON artifact list supplies the paths to the Rust test executables.
+The same release CLI is used for validation and packaging.
+Pull requests run the same Rust and encode/decode checks on Windows and Linux
+in the separate `Tests` workflow, which has read-only repository permissions
+and does not create releases or publish crates.
+New commits to a pull request cancel its superseded test runs.
 
 Stable releases also publish `jixel-cli` to crates.io from the corresponding
 `vX.Y.Z` tag. Nightly releases never publish crates. The repository must have a
@@ -40,8 +63,11 @@ Failed builds and failed releases do not publish crates. After fixing a missing
 or expired token, rerun the failed publishing job or start another
 manual stable run.
 
-The prepare job checks publishing conditions and shell error handling before
-releasing. Run these regression checks locally with PyYAML installed and Bash on PATH.
+The prepare job checks publishing conditions, shell error handling, and both
+platforms' stable/nightly packaging before releasing. Run these regression
+checks locally with PyYAML installed and Bash, PowerShell (`pwsh`), and `tar` on PATH.
+The checks package synthetic binaries in temporary directories; they do not
+create releases or publish crates.
 On Windows, put Git Bash before the WSL launcher in PATH for this session.
 
 ```powershell
@@ -51,6 +77,32 @@ python .github/scripts/test_release.py
 
 ## Building & testing
 
+### Linux
+
+```sh
+sudo apt-get install build-essential   # Ubuntu/Debian, if needed
+cargo build --release                 # -> target/release/jixel-cli
+./target/release/jixel-cli --version
+cargo test --release
+# Optional: install the executable on your PATH
+cargo install --path .
+```
+
+For the full encode/decode matrix, install PowerShell 7 (`pwsh`) and Bash,
+then run from the repository root using the checked-in fixtures:
+
+```sh
+cargo build --release --bins --example verify
+pwsh -NoProfile -File ./run-tests.ps1   # 114-case cjxl-syntax matrix
+./target/release/examples/verify       # 59 decode checks (jxl-oxide)
+```
+
+Normal CLI builds and `cargo test` do not require PowerShell.
+`gen-test-images.ps1` uses Windows GDI+ and is only needed when regenerating
+the 8-bit fixtures on Windows.
+
+### Windows
+
 ```powershell
 cd jixel-cli
 cargo build --release        # -> target\release\jixel-cli.exe
@@ -58,11 +110,12 @@ cargo build --release        # -> target\release\jixel-cli.exe
 .\build.ps1 -Test
 ```
 
-Run `cargo test` for the Rust regressions. On Windows this covers file
-identity and replacement failures, signed arguments, JPEG reconstruction,
+Run `cargo test` for the Rust regressions. This covers file
+identity, signed arguments, JPEG reconstruction,
 no-clobber races, report streams, sidecar contents and multigroup
 fast-lossless round trips. The ownership tests check that removing alpha
 reuses the decoded allocation at the original sample depth.
+Windows also checks replacement failures when another process holds a file open.
 
 Build the CLI and verifier together so both decode JPEG pixels with the
 same dependencies. The matrix clears `test-output/*.jxl` in its working
