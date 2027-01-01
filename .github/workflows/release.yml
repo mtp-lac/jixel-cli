@@ -102,7 +102,22 @@ jobs:
 
   build:
     needs: prepare
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            platform: windows-x86_64
+            executable: jixel-cli.exe
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            platform: linux-x86_64
+            executable: jixel-cli
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: pwsh
     steps:
       # Build exactly the commit prepared above, including any version sync.
       - uses: actions/checkout@v4
@@ -121,7 +136,7 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-pc-windows-msvc
+          targets: ${{ matrix.target }}
 
       - name: Build release
         run: cargo build --release
@@ -129,6 +144,7 @@ jobs:
       - name: Verify binary and resolved library versions
         env:
           EXPECTED_VERSION: ${{ needs.prepare.outputs.version }}
+          CLI_BINARY: ./target/release/${{ matrix.executable }}
         run: |
           $metadata = cargo metadata --format-version 1 --locked | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0) { exit 1 }
@@ -136,19 +152,17 @@ jobs:
           if ($jixel.Count -ne 1 -or $jixel[0].version -ne $env:EXPECTED_VERSION) {
             throw "Resolved jixel version does not match $($env:EXPECTED_VERSION)"
           }
-          $version = & .\target\release\jixel-cli.exe --version
+          $version = & $env:CLI_BINARY --version
           if ($LASTEXITCODE -ne 0 -or $version -ne "jixel-cli $($env:EXPECTED_VERSION)") {
             throw "Unexpected CLI version: $version"
           }
 
       - name: Run tests
         run: |
-          # gen-test-images and run-tests share fixtures in the same workspace.
-          pwsh -NoProfile -ExecutionPolicy Bypass -File ./gen-test-images.ps1
+          # Use the checked-in fixtures on both platforms.
+          cargo test --release
           if ($LASTEXITCODE -ne 0) { exit 1 }
-          cargo run --release --example gen16
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-          pwsh -NoProfile -ExecutionPolicy Bypass -File ./run-tests.ps1
+          pwsh -NoProfile -File ./run-tests.ps1
           if ($LASTEXITCODE -ne 0) { exit 1 }
           cargo run --release --example verify
           if ($LASTEXITCODE -ne 0) { exit 1 }
@@ -157,17 +171,24 @@ jobs:
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
           CHANNEL: ${{ needs.prepare.outputs.channel }}
+          PLATFORM: ${{ matrix.platform }}
         run: |
           $suffix = if ($env:CHANNEL -eq 'nightly') { '-nightly' } else { '' }
-          $zip = "jixel-cli-jxl-$($env:VERSION)$suffix-windows-x86_64.zip"
-          Compress-Archive -Path target\release\jixel-cli.exe -DestinationPath $zip
-          Write-Host "Created $zip"
+          $archive = "jixel-cli-jxl-$($env:VERSION)$suffix-$($env:PLATFORM)"
+          if ($IsWindows) {
+            Compress-Archive -Path target/release/jixel-cli.exe -DestinationPath "$archive.zip"
+          } else {
+            tar -czf "$archive.tar.gz" -C target/release jixel-cli
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+          }
+          Write-Host "Created $archive archive"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: jixel-cli-windows
-          path: jixel-cli-jxl-*.zip
+          name: jixel-cli-${{ matrix.platform }}
+          path: jixel-cli-jxl-*-${{ matrix.platform }}.*
+          if-no-files-found: error
 
   release:
     needs: [prepare, build]
@@ -179,10 +200,11 @@ jobs:
           fetch-depth: 0
           fetch-tags: true
 
-      - name: Download artifact
+      - name: Download artifacts
         uses: actions/download-artifact@v4
         with:
-          name: jixel-cli-windows
+          pattern: jixel-cli-*
+          merge-multiple: true
           path: ./release
 
       - name: Generate changelog
@@ -224,7 +246,7 @@ jobs:
           set -euo pipefail
           git tag --force nightly HEAD
           git push --force origin refs/tags/nightly
-          # Remove obsolete versioned ZIPs from the rolling release.
+          # Remove obsolete versioned archives from the rolling release.
           if gh release view nightly > /dev/null 2>&1; then
             while IFS= read -r asset; do
               gh release delete-asset nightly "$asset" --yes
@@ -248,7 +270,9 @@ jobs:
 
             ### Changes
             ${{ steps.changelog.outputs.changelog }}
-          files: ./release/*.zip
+          files: |
+            ./release/*.zip
+            ./release/*.tar.gz
           draft: false
           prerelease: ${{ needs.prepare.outputs.channel == 'nightly' }}
           make_latest: ${{ needs.prepare.outputs.channel == 'stable' && 'true' || 'false' }}

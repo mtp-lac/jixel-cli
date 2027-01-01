@@ -1,13 +1,13 @@
 # jixel-cli - JPEG XL Encoder CLI
 
-A Windows command-line adapter for the [jixel](https://github.com/awxkee/jixel)
+A Windows and Linux command-line adapter for the [jixel](https://github.com/awxkee/jixel)
 JPEG XL encoder library. The library is used **unmodified** as a crates.io
 dependency, and the command-line interface follows **libjxl's
 `cjxl`**: same positionals, flag spellings, and default semantics wherever
 jixel's API can express them. See [docs/cjxl-alignment.md](<docs/cjxl-alignment.md>)
 for the full diff.
 
-[Download the nightly Windows build](https://github.com/mtp-lac/jixel-cli/releases/tag/nightly)
+[Download the nightly Windows or Linux build](https://github.com/mtp-lac/jixel-cli/releases/tag/nightly)
 for the latest changes on `main`. Nightly builds are GitHub prereleases and
 are never published to crates.io.
 
@@ -16,6 +16,20 @@ are never published to crates.io.
 ```
 jixel-cli [OPTIONS] INPUT [OUTPUT]
 ```
+
+On Linux, extract the `linux-x86_64.tar.gz` release asset and run `./jixel-cli`
+(or install it on your `PATH`). Linux releases target x86-64 GNU/Linux and
+are built on Ubuntu 24.04. For other Linux environments, see
+[building from source](docs/building.md#linux).
+
+```sh
+./jixel-cli photo.png photo.jxl -d 0
+./jixel-cli photo.png - --stats > photo.jxl
+./jixel-cli - - < photo.jpg > photo.jxl
+```
+
+The examples below use the Windows executable name `jixel-cli.exe`; on Linux,
+use `jixel-cli` instead.
 
 ```powershell
 # cjxl-style invocations
