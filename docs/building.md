@@ -49,6 +49,7 @@ The same release CLI is used for validation and packaging.
 Pull requests run the same Rust and encode/decode checks on Windows and Linux
 in the separate `Tests` workflow, which has read-only repository permissions
 and does not create releases or publish crates.
+New commits to a pull request cancel its superseded test runs.
 
 Stable releases also publish `jixel-cli` to crates.io from the corresponding
 `vX.Y.Z` tag. Nightly releases never publish crates. The repository must have a
