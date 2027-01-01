@@ -40,13 +40,19 @@ jobs:
         run: python .github/scripts/version.py
 
       - name: Build release
-        run: cargo build --release
+        run: |
+          New-Item -ItemType Directory -Force target | Out-Null
+          cargo build --release --bins --tests --example verify --message-format=json-render-diagnostics > target/build-artifacts.jsonl
+          if ($LASTEXITCODE -ne 0) { exit 1 }
 
       - name: Run Rust tests
-        run: cargo test --release
+        run: pwsh -NoProfile -File .github/scripts/run-rust-tests.ps1
 
       - name: Run encode matrix
         run: pwsh -NoProfile -File ./run-tests.ps1
 
       - name: Verify decoded pixels
-        run: cargo run --release --example verify
+        run: |
+          $extension = if ($IsWindows) { '.exe' } else { '' }
+          & "./target/release/examples/verify$extension"
+          if ($LASTEXITCODE -ne 0) { exit 1 }

@@ -139,7 +139,10 @@ jobs:
           targets: ${{ matrix.target }}
 
       - name: Build release
-        run: cargo build --release
+        run: |
+          New-Item -ItemType Directory -Force target | Out-Null
+          cargo build --release --bins --tests --example verify --message-format=json-render-diagnostics > target/build-artifacts.jsonl
+          if ($LASTEXITCODE -ne 0) { exit 1 }
 
       - name: Verify binary and resolved library versions
         env:
@@ -160,11 +163,12 @@ jobs:
       - name: Run tests
         run: |
           # Use the checked-in fixtures on both platforms.
-          cargo test --release
+          pwsh -NoProfile -File .github/scripts/run-rust-tests.ps1
           if ($LASTEXITCODE -ne 0) { exit 1 }
           pwsh -NoProfile -File ./run-tests.ps1
           if ($LASTEXITCODE -ne 0) { exit 1 }
-          cargo run --release --example verify
+          $extension = if ($IsWindows) { '.exe' } else { '' }
+          & "./target/release/examples/verify$extension"
           if ($LASTEXITCODE -ne 0) { exit 1 }
 
       - name: Package executable

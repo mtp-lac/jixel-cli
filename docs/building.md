@@ -42,6 +42,10 @@ Both channels can be selected manually using the workflow's `channel` input.
 Each platform verifies the manifest, resolved library, and binary versions,
 runs the Rust regressions and encode/decode matrix, and packages its executable.
 Both builds must succeed before the release is published.
+Each platform uses one Cargo invocation to build the release CLI, the verifier,
+and the Rust test executables. Later steps run the existing binaries directly;
+Cargo's JSON artifact list supplies the paths to the Rust test executables.
+The same release CLI is used for validation and packaging.
 Pull requests run the same Rust and encode/decode checks on Windows and Linux
 in the separate `Tests` workflow, which has read-only repository permissions
 and does not create releases or publish crates.

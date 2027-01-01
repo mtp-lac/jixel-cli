@@ -97,6 +97,18 @@ class ReleaseBuildTests(unittest.TestCase):
                 result = self.run_packaging(directory, platform["platform"], "stable")
                 self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_validation_uses_a_single_build_per_platform(self):
+        pr_jobs = yaml.safe_load(WORKFLOW.with_name("test.yml").read_text(encoding="utf-8"))["jobs"]
+        for name, job in (("Release", self.build), ("Tests", pr_jobs["test"])):
+            with self.subTest(workflow=name):
+                scripts = "\n".join(step.get("run", "") for step in job["steps"])
+                compiles = re.findall(r"(?m)^\s*cargo (?:build|test|run)\b[^\n]*", scripts)
+                self.assertEqual(len(compiles), 1, compiles)
+                self.assertIn("cargo build --release --bins --tests --example verify", compiles[0])
+                self.assertIn("--message-format=json-render-diagnostics", compiles[0])
+                self.assertIn(".github/scripts/run-rust-tests.ps1", scripts)
+                self.assertIn("./target/release/examples/verify$extension", scripts)
+
 
 class PublishCrateTests(unittest.TestCase):
     def setUp(self):
